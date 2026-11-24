@@ -144,11 +144,12 @@ if [ "$ARM" != "idm" ]; then
     EXTRA_EVAL=(--context-file "$OUT/pred_ctx.jsonl")
     EXTRA_CF=(--context-file "$OUT/pred_ctx_cf.jsonl")
   fi
+  EVAL_BS="${EVAL_BS:-48}"
   python -m physwm.vlm.infer --data "$DATA" --splits "${EVAL_SPLITS[@]}" \
-    --tasks A B --lora "$OUT/adapter" --style "$STYLE" --no-pe \
+    --tasks A B --lora "$OUT/adapter" --style "$STYLE" --no-pe --batch-size "$EVAL_BS" \
     "${FRAME_ARGS[@]}" "${EXTRA_EVAL[@]}" "${EVAL_LIMIT[@]}" --out "$OUT/pred_ood.jsonl"
   python -m physwm.vlm.infer --data "$DATA/cf" --splits val \
-    --tasks B --lora "$OUT/adapter" --style "$STYLE" --no-pe \
+    --tasks B --lora "$OUT/adapter" --style "$STYLE" --no-pe --batch-size "$EVAL_BS" \
     "${FRAME_ARGS[@]}" "${EXTRA_CF[@]}" --out "$OUT/pred_cf.jsonl"
 fi
 

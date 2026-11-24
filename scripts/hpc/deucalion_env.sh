@@ -20,7 +20,7 @@ export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}"
 export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
-mkdir -p "$TMPDIR" 2>/dev/null || true
+mkdir -p "$TMPDIR" "$XDG_CACHE_HOME/torch/kernels" 2>/dev/null || true
 
 if command -v module >/dev/null 2>&1; then
   module load Python/3.11.5-GCCcore-13.2.0 2>/dev/null || true

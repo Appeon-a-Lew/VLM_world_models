@@ -223,19 +223,14 @@ def main():
             continue  # zero variance group provides no gradient signal
         adv = torch.tensor((r_arr - r_arr.mean()) / (r_arr.std() + 1e-6), device="cuda")
 
-        # 3. Build full sequence batch (repeat visual tensors G times)
+        # 3. Build full sequence batch (repeat ONLY visual tensors G times; never copy prompt-length mm_token_type_ids)
         pad_id = processor.tokenizer.pad_token_id or processor.tokenizer.eos_token_id
         attn_mask = (gen_ids != pad_id).long()
         attn_mask[:, :prompt_len] = 1
         full_inputs = {"input_ids": gen_ids, "attention_mask": attn_mask}
-        for k, v in prompt_inputs.items():
-            if k in ("input_ids", "attention_mask"):
-                continue
-            if k == "pixel_values":
-                full_inputs[k] = v.repeat(args.group_size, 1)
-            elif k == "image_grid_thw":
-                full_inputs[k] = v.repeat(args.group_size, 1)
-            else:
+        for k in ("pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw"):
+            if k in prompt_inputs:
+                v = prompt_inputs[k]
                 full_inputs[k] = v.repeat(args.group_size, *([1] * (v.ndim - 1)))
 
         # 4. Reference logprobs (zero extra base-model VRAM via adapter switching)
