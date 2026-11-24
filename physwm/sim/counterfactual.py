@@ -7,6 +7,7 @@ import argparse
 import copy
 import hashlib
 import json
+import multiprocessing as mp
 from pathlib import Path
 
 import mujoco
@@ -212,74 +213,90 @@ def simulate_family(cfg, seed, split):
     return results
 
 
+def _run_one_family(args):
+    cfg, seed, split, split_dir_str = args
+    split_dir = Path(split_dir_str)
+    family = simulate_family(cfg, seed, split)
+    reference = split_dir / family["original"][0].episode.episode_id
+    if reference.exists() and (reference / "meta.json").exists():
+        model_path, state_path = reference / "model.xml", reference / "initial_state.npz"
+        if model_path.exists() and _hash(model_path.read_bytes()) != family["original"][1]["model_sha256"]:
+            raise ValueError(f"model snapshot mismatch: {model_path}")
+        if state_path.exists():
+            with np.load(state_path, allow_pickle=False) as saved:
+                if _hash(saved["state"].tobytes()) != family["original"][1]["state_sha256"]:
+                    raise ValueError(f"state snapshot mismatch: {state_path}")
+    ep_ids = []
+    for variant, (data, meta) in family.items():
+        path = split_dir / data.episode.episode_id
+        if path.exists() and any(path.iterdir()) and not (path / "meta.json").exists():
+            raise ValueError(f"incomplete episode without identity marker: {path}")
+        if path.exists() and (path / "meta.json").exists():
+            if not (path / "counterfactual.json").exists() or json.loads((path / "counterfactual.json").read_text()) != meta:
+                raise ValueError(f"counterfactual identity mismatch: {path}")
+            if json.loads((path / "meta.json").read_text()) != data.episode.to_dict():
+                raise ValueError(f"episode identity mismatch: {path}")
+        path.mkdir(parents=True, exist_ok=True)
+        for view, frame in data.rgb:
+            rgb_name = frame_file_name("rgb", view, frame)
+            seg_name = frame_file_name("seg", view, frame)
+            depth_name = frame_file_name("depth", view, frame)
+            if not (path / rgb_name).exists():
+                Image.fromarray(data.rgb[(view, frame)]).save(path / rgb_name)
+            if not (path / seg_name).exists():
+                Image.fromarray(data.seg[(view, frame)]).save(path / seg_name)
+            if not (path / depth_name).exists():
+                np.savez_compressed(path / depth_name, depth=data.depth[(view, frame)].astype(np.float16))
+        if not (path / "traj.npz").exists():
+            np.savez_compressed(path / "traj.npz", t=data.traj_t, pos=data.traj_pos, quat=data.traj_quat)
+        if variant == "original":
+            if not (path / "model.xml").exists():
+                (path / "model.xml").write_text(family.model_xml)
+            if not (path / "initial_state.npz").exists():
+                np.savez_compressed(path / "initial_state.npz", state=family.initial_state, state_spec="mjSTATE_INTEGRATION", mujoco_version=mujoco.__version__)
+        if not (path / "counterfactual.json").exists():
+            (path / "counterfactual.json").write_text(json.dumps(meta, indent=1))
+        if not (path / "meta.json").exists():
+            data.episode.save(path / "meta.json")
+        ep_ids.append(data.episode.episode_id)
+    return seed, ep_ids
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--config", required=True); p.add_argument("--split", required=True)
     p.add_argument("--seed-start", type=int, default=9901000); p.add_argument("--n", type=int, default=100)
     p.add_argument("--out", required=True)
+    p.add_argument("--workers", type=int, default=1)
     a = p.parse_args()
-    if a.n <= 0 or a.seed_start < 9901000 or a.split not in ("train", "val"):
-        p.error("n must be positive, seed-start >= 9901000, and split must be train or val")
+    if a.n <= 0 or a.seed_start < 9901000 or a.split not in ("train", "val") or a.workers < 1:
+        p.error("n and workers must be positive, seed-start >= 9901000, and split must be train or val")
     cfg = load_config(a.config)
     identity = generation_identity(cfg)
     identity["counterfactual_source_sha256"] = _hash(Path(__file__).read_bytes())
     identity["variants"] = list(VARIANTS)
     split_dir = Path(a.out) / a.split
     prepare_split(split_dir, identity, a.seed_start, a.n)
-    ids = []
+    seeds = []
     seed = a.seed_start
-    selected = 0
-    while selected < a.n:
-        # The seed alone assigns the family to a split, regardless of invocation.
-        assigned = family_split(seed)
-        if assigned != a.split:
-            seed += 1
-            continue
-        selected += 1
-        family = simulate_family(cfg, seed, a.split)
-        reference = split_dir / family["original"][0].episode.episode_id
-        if reference.exists() and (reference / "meta.json").exists():
-            model_path, state_path = reference / "model.xml", reference / "initial_state.npz"
-            if model_path.exists() and _hash(model_path.read_bytes()) != family["original"][1]["model_sha256"]:
-                raise ValueError(f"model snapshot mismatch: {model_path}")
-            if state_path.exists():
-                with np.load(state_path, allow_pickle=False) as saved:
-                    if _hash(saved["state"].tobytes()) != family["original"][1]["state_sha256"]:
-                        raise ValueError(f"state snapshot mismatch: {state_path}")
-        for variant, (data, meta) in family.items():
-            path = split_dir / data.episode.episode_id
-            if path.exists() and any(path.iterdir()) and not (path / "meta.json").exists():
-                raise ValueError(f"incomplete episode without identity marker: {path}")
-            if path.exists() and (path / "meta.json").exists():
-                if not (path / "counterfactual.json").exists() or json.loads((path / "counterfactual.json").read_text()) != meta:
-                    raise ValueError(f"counterfactual identity mismatch: {path}")
-                if json.loads((path / "meta.json").read_text()) != data.episode.to_dict():
-                    raise ValueError(f"episode identity mismatch: {path}")
-            path.mkdir(parents=True, exist_ok=True)
-            for view, frame in data.rgb:
-                rgb_name = frame_file_name("rgb", view, frame)
-                seg_name = frame_file_name("seg", view, frame)
-                depth_name = frame_file_name("depth", view, frame)
-                if not (path / rgb_name).exists():
-                    Image.fromarray(data.rgb[(view, frame)]).save(path / rgb_name)
-                if not (path / seg_name).exists():
-                    Image.fromarray(data.seg[(view, frame)]).save(path / seg_name)
-                if not (path / depth_name).exists():
-                    np.savez_compressed(path / depth_name, depth=data.depth[(view, frame)].astype(np.float16))
-            if not (path / "traj.npz").exists():
-                np.savez_compressed(path / "traj.npz", t=data.traj_t, pos=data.traj_pos, quat=data.traj_quat)
-            if variant == "original":
-                if not (path / "model.xml").exists():
-                    (path / "model.xml").write_text(family.model_xml)
-                if not (path / "initial_state.npz").exists():
-                    np.savez_compressed(path / "initial_state.npz", state=family.initial_state, state_spec="mjSTATE_INTEGRATION", mujoco_version=mujoco.__version__)
-            if not (path / "counterfactual.json").exists():
-                (path / "counterfactual.json").write_text(json.dumps(meta, indent=1))
-            if not (path / "meta.json").exists():
-                data.episode.save(path / "meta.json")
-            ids.append(data.episode.episode_id)
-        print(f"{a.split}: family {selected}/{a.n} seed={seed} complete", flush=True)
+    while len(seeds) < a.n:
+        if family_split(seed) == a.split:
+            seeds.append(seed)
         seed += 1
+    jobs = [(cfg, s, a.split, str(split_dir)) for s in seeds]
+    ids = []
+    if a.workers == 1:
+        for idx, job in enumerate(jobs, 1):
+            s, ep_ids = _run_one_family(job)
+            ids.extend(ep_ids)
+            print(f"{a.split}: family {idx}/{a.n} seed={s} complete", flush=True)
+    else:
+        ctx = mp.get_context("spawn")
+        with ctx.Pool(a.workers) as pool:
+            for idx, (s, ep_ids) in enumerate(pool.imap_unordered(_run_one_family, jobs, chunksize=2), 1):
+                ids.extend(ep_ids)
+                if idx % 20 == 0 or idx == a.n:
+                    print(f"{a.split}: family {idx}/{a.n} seed={s} complete", flush=True)
     (split_dir / "index.jsonl").write_text("".join(json.dumps({"episode_id": i}) + "\n" for i in sorted(ids)))
     (split_dir / "generation.json").write_text(json.dumps({"config": cfg, "seed_start": a.seed_start, "n": a.n, "ok": len(ids), "errors": []}, indent=1))
 

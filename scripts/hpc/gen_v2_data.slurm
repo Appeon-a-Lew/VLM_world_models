@@ -50,8 +50,8 @@ python -m physwm.sim.generate --config configs/sim_v2_shortcut_train.yaml    --s
 python -m physwm.sim.generate --config configs/sim_v2_shortcut_reversed.yaml --split shortcut_reversed --seed-start 7000000 --n "$N_VAL"      --out "$DATA" --workers "$WORKERS"
 
 # 4. Matched counterfactual families (train + val)
-python -m physwm.sim.counterfactual --config configs/sim_v2_train.yaml --split train --seed-start 9901001 --n "$N_CF_TRAIN" --out "$DATA/cf"
-python -m physwm.sim.counterfactual --config configs/sim_v2_train.yaml --split val   --seed-start 9901000 --n "$N_CF_VAL"   --out "$DATA/cf"
+python -m physwm.sim.counterfactual --config configs/sim_v2_train.yaml --split train --seed-start 9901001 --n "$N_CF_TRAIN" --out "$DATA/cf" --workers "$WORKERS"
+python -m physwm.sim.counterfactual --config configs/sim_v2_train.yaml --split val   --seed-start 9901000 --n "$N_CF_VAL"   --out "$DATA/cf" --workers "$WORKERS"
 
 # 5. Trivial physics baselines (static & const_velocity)
 python -m physwm.eval.baselines --data "$DATA" \
