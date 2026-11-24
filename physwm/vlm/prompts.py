@@ -39,6 +39,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from physwm import geometry as G
 from physwm.eval.metrics import (NEXT_FRAME_TASK, TASK_TIME, gt_centers_cam, gt_extents,
                                  task_time)
 from physwm.schema import Episode
@@ -48,12 +49,49 @@ FRAME = (
     "Use the camera coordinate frame in metres: x points right, y points down, "
     "z points forward along the viewing direction."
 )
+EGO_FRAME = (
+    "For displacements (delta), use the viewer upright frame in metres: "
+    "+x points right, +y points horizontally away from the camera, +z points straight up "
+    "(sliding on the table has dz = 0; falling drops along -z)."
+)
 
 IDP_TASK = "I"
+CTX_TASK = "C"                      # modular PCB perception/context builder task
+CF_TASK = "CF"                      # paired causal counterfactual task
 IDP_TIME = 0.1                      # s; fixed early post-action input frame (research/PREREG.md)
 IDP_AMBIGUOUS_M = 0.02              # m; target motion below this at t = IDP_TIME -> no-motion class
 IDP_STRENGTH_BINS = ((0.75, "weak"), (1.2, "medium"), (None, "strong"))   # by action.speed, m/s
 NO_MOTION_LABEL = "no clear motion"
+ROLLOUT_STEPS = (0.25, 0.5, 1.0)    # short-horizon autoregressive rollout timestamps (s)
+
+
+def rollout_times(ep: Episode, target_t: float = 1.0) -> list[float]:
+    """Intermediate rollout timestamps available in ``ep.times``, always ending at ``target_t``."""
+    out = [t for t in ROLLOUT_STEPS if t < target_t - 1e-6 and any(abs(x - t) < 1e-6 for x in ep.times)]
+    if not out and any(abs(x - 0.5) < 1e-6 for x in ep.times) and target_t > 0.5 + 1e-6:
+        out = [0.5]
+    out.append(float(target_t))
+    return out
+
+
+def _ego_deltas(ep: Episode, t: float, t0: float = 0.0) -> np.ndarray:
+    p0 = np.asarray([s.pos for s in ep.state_at(t0)], dtype=float)
+    pt = np.asarray([s.pos for s in ep.state_at(t)], dtype=float)
+    return G.world_delta_to_ego(pt - p0, ep.camera.cam2world)
+
+
+def _step_payload(ep: Episode, t: float, t0: float = 0.0) -> list[dict]:
+    deltas = _ego_deltas(ep, t, t0)
+    states = ep.state_at(t)
+    return [
+        {
+            "label": o.name,
+            "delta": [round(float(v), 3) for v in deltas[i]],
+            "on_table": bool(states[i].on_table),
+            "toppled": bool(states[i].toppled),
+        }
+        for i, o in enumerate(ep.objects)
+    ]
 
 
 def _intrinsics(ep: Episode) -> str:
@@ -151,13 +189,13 @@ def _direction_line(ep: Episode, mode: str) -> str:
 
 def prompt_text(ep: Episode, task: str, style: str = "center",
                 frames: tuple[int, ...] = (0,), include_action: bool = True,
-                oracle_context: bool = False, direction_input: str = "text") -> str:
+                oracle_context: bool = False, direction_input: str = "text",
+                injected_context: dict | None = None) -> str:
     """Prompt for one (episode, task); with several input frames it also states their times.
 
     ``oracle_context`` injects the simulator-provided action context into forward-prediction
-    prompts (tasks B/N, any style); task A never receives it (perception task; the context
-    names the action target). The direction_input option adds a nominal or recorded
-    camera-frame direction vector to forward prompts.
+    prompts (tasks B/N, any style); ``injected_context`` supplies predicted context from a
+    separate PCB perception model. Task A never receives action context.
     """
     frames = tuple(frames) if frames else (0,)
     names = ", ".join(o.name for o in ep.objects)
@@ -172,7 +210,67 @@ def prompt_text(ep: Episode, task: str, style: str = "center",
             f"A camera looks at objects on a table. {_intrinsics(ep)} {FRAME}\n"
             f"Objects: {names}.\n{times}{ask}\n{fmt}"
         )
-    if style == "chain3d":
+    if task == CTX_TASK:
+        prefix = f"Action: {ep.action.text}\n" if include_action else ""
+        ask = (f"{prefix}Describe the pre-action physical scene structure: what each object rests on "
+               "(table, another object's name, or none if suspended), the target's distance to the "
+               "table edge along the action, and any obstacles in its path.")
+        fmt = (
+            'Answer only with JSON: {"support": {"<object>": "table|<object>|none", ...}, '
+            '"action_context": {"target": "<object>", "direction": "left|right|away|toward|down", '
+            '"edge_distance_m": <number|null>, "obstacles": [{"label": "<object>", "distance_m": <number>}, ...]}}.'
+        )
+        return (
+            f"A camera looks at objects on a table. {_intrinsics(ep)} {FRAME}\n"
+            f"Objects: {names}.\n{ask}\n{fmt}"
+        )
+    if style == "direct":
+        ask = _ask(ep, task, "3D bounding box and physical outcome (on_table, toppled)",
+                   frames, include_action=include_action)
+        fmt = (
+            'Answer only with a JSON list, one entry per listed object: '
+            '[{"label": "<object>", "center": [x, y, z], "extents": [ex, ey, ez], '
+            '"on_table": true|false, "toppled": true|false}, ...]. '
+            "center is the object centre in metres, extents are the full body-axis sizes in metres, "
+            "on_table is whether the object remains on the table, and toppled is whether it fell over."
+        )
+    elif style == "rollout":
+        t_cur = float(ep.frame_times[frames[-1]])
+        if task == "A":
+            ask = ("Report the 3D bounding box of each listed object at t = 0.0 s together with "
+                   "what each object rests on.")
+            fmt = (
+                'Answer only with a JSON object: {"current": [{"label": "<object>", '
+                '"center": [x, y, z], "extents": [ex, ey, ez], "support": "table|<object>|none"}, ...]}. '
+                "center and extents are in camera-frame metres."
+            )
+        else:
+            t_fut = task_time(ep, task, frames)
+            step_ts = rollout_times(ep, t_fut)
+            step_str = ", ".join(f"{t:.2g}" for t in step_ts)
+            if include_action:
+                prefix = f"Action: {ep.action.text}\n"
+                ask = (
+                    f"{prefix}First report each object's 3D bounding box and support at t = 0.0 s, "
+                    f"then simulate the scene step by step at t = {step_str} s by predicting each "
+                    f"object's upright displacement delta [dx, dy, dz] from t = 0.0 s, whether it "
+                    f"remains on_table, and whether it toppled."
+                )
+            else:
+                ask = (
+                    f"Observe the motion across the frames (up to t = {t_cur:.1f} s). First report "
+                    f"each object's 3D bounding box and support at t = 0.0 s, then predict its "
+                    f"upright displacement delta [dx, dy, dz] from t = 0.0 s, on_table, and toppled "
+                    f"step by step at t = {step_str} s."
+                )
+            fmt = (
+                f"{EGO_FRAME}\n"
+                'Answer only with a JSON object: {"current": [{"label": "<object>", '
+                '"center": [x, y, z], "extents": [ex, ey, ez], "support": "table|<object>|none"}, ...], '
+                '"steps": {"<t>": [{"label": "<object>", "delta": [dx, dy, dz], '
+                '"on_table": true|false, "toppled": true|false}, ...], ...}}.'
+            )
+    elif style == "chain3d":
         t_cur = float(ep.frame_times[frames[-1]])
         t_fut = task_time(ep, task, frames)
         prefix = f"Action: {ep.action.text}\n" if include_action and task != "A" else ""
@@ -253,10 +351,13 @@ def prompt_text(ep: Episode, task: str, style: str = "center",
     # result cannot hide a support-prediction failure (predicted support is scored
     # separately by idpmetrics).
     ctx_line = ""
-    if task != "A" and oracle_context:
-        ctx_line = f"Physical context: {json.dumps(oracle_payload(ep, float(ep.frame_times[frames[-1]])))}\n"
+    if task != "A" and task != CTX_TASK:
+        if injected_context is not None:
+            ctx_line = f"Physical context: {json.dumps(injected_context)}\n"
+        elif oracle_context:
+            ctx_line = f"Physical context: {json.dumps(oracle_payload(ep, float(ep.frame_times[frames[-1]])))}\n"
     direction_line = ""
-    if include_action and task in ("B", NEXT_FRAME_TASK) and direction_input != "text":
+    if include_action and task in ("B", NEXT_FRAME_TASK) and direction_input != "text" and ep.action.type != "drop":
         direction_line = _direction_line(ep, direction_input)
     return (
         f"A camera looks at objects on a table. {_intrinsics(ep)} {FRAME}\n"
@@ -264,20 +365,82 @@ def prompt_text(ep: Episode, task: str, style: str = "center",
     )
 
 
+def cf_prompt_text(base_ep: Episode, var_ep: Episode, variant: str,
+                   style: str = "rollout", frames: tuple[int, ...] = (0,)) -> str:
+    """Paired causal-intervention prompt: show base action & outcome, ask for variant outcome."""
+    names = ", ".join(o.name for o in var_ep.objects)
+    base_outcome = _step_payload(base_ep, 1.0, 0.0)
+    step_ts = rollout_times(var_ep, 1.0)
+    step_str = ", ".join(f"{t:.2g}" for t in step_ts)
+    if style == "rollout":
+        fmt = (
+            f"{EGO_FRAME}\n"
+            'Answer only with a JSON object: {"current": [{"label": "<object>", '
+            '"center": [x, y, z], "extents": [ex, ey, ez], "support": "table|<object>|none"}, ...], '
+            '"steps": {"<t>": [{"label": "<object>", "delta": [dx, dy, dz], '
+            '"on_table": true|false, "toppled": true|false}, ...], ...}}.'
+        )
+        ask = (
+            f"Reference action on this scene: {base_ep.action.text}\n"
+            f"Reference outcome at t = 1.0 s (upright delta, on_table, toppled): {json.dumps(base_outcome)}\n"
+            f"Counterfactual intervention ({variant}) — New action: {var_ep.action.text}\n"
+            f"Predict the objects' t = 0.0 s boxes/support and step-by-step upright displacements, "
+            f"on_table, and toppled at t = {step_str} s under the new action."
+        )
+    else:
+        fmt = (
+            'Answer only with a JSON list: '
+            '[{"label": "<object>", "center": [x, y, z], "extents": [ex, ey, ez], '
+            '"on_table": true|false, "toppled": true|false}, ...].'
+        )
+        ask = (
+            f"Reference action on this scene: {base_ep.action.text}\n"
+            f"Reference outcome at t = 1.0 s (upright delta, on_table, toppled): {json.dumps(base_outcome)}\n"
+            f"Counterfactual intervention ({variant}) — New action: {var_ep.action.text}\n"
+            f"Predict the 3D bounding box and physical outcome (on_table, toppled) of each object at t = 1.0 s."
+        )
+    return (
+        f"A camera looks at objects on a table. {_intrinsics(var_ep)} {FRAME}\n"
+        f"Objects: {names}.\n{ask}\n{fmt}"
+    )
+
+
 def target_text(ep: Episode, task: str, style: str = "center",
                 frames: tuple[int, ...] = (0,)) -> str:
-    """Ground-truth answer string; "box3d" adds full body-axis extents to the centres,
-    "chain3d" outputs {"current": [...at last input frame...], "future": [...at task_time...]},
-    "ctx3d" additionally emits the frozen action_context payload and per-object support,
-    and task I returns the GT inverse-dynamics answer.
-
-    ``frames`` select the last input frame and task-N target time.
-    """
+    """Ground-truth answer string for all tasks and styles."""
     frames = tuple(frames) if frames else (0,)
     if task == IDP_TASK:
         return json.dumps(idp_target(ep))
+    if task == CTX_TASK:
+        return json.dumps(oracle_payload(ep, 0.0))
     t = task_time(ep, task, frames)
     c = gt_centers_cam(ep, t)
+    if style == "direct":
+        e = gt_extents(ep)
+        st = ep.state_at(t)
+        return json.dumps([
+            {"label": o.name,
+             "center": [round(float(v), 3) for v in c[i]],
+             "extents": [round(float(v), 3) for v in e[i]],
+             "on_table": bool(st[i].on_table),
+             "toppled": bool(st[i].toppled)}
+            for i, o in enumerate(ep.objects)
+        ])
+    if style == "rollout":
+        cur = gt_centers_cam(ep, 0.0)
+        e = gt_extents(ep)
+        sup = support_map(ep, 0.0)
+        cur_list = [
+            {"label": o.name,
+             "center": [round(float(v), 3) for v in cur[i]],
+             "extents": [round(float(v), 3) for v in e[i]],
+             "support": sup[o.id]}
+            for i, o in enumerate(ep.objects)
+        ]
+        if task == "A":
+            return json.dumps({"current": cur_list})
+        steps = {f"{ts:.2g}": _step_payload(ep, ts, 0.0) for ts in rollout_times(ep, t)}
+        return json.dumps({"current": cur_list, "steps": steps})
     if style == "chain3d":
         t_cur = float(ep.frame_times[frames[-1]])
         c_cur = gt_centers_cam(ep, t_cur)

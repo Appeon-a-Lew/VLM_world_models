@@ -1,0 +1,18 @@
+# Shortcut-reversed test split: warm colors are light, cool colors are heavy.
+base: sim_v2_shortcut_train.yaml
+name: v2_shortcut_reversed
+
+objects:
+  color_density_map:
+    red: [200, 350]
+    orange: [200, 350]
+    yellow: [200, 350]
+    pink: [200, 350]
+    brown: [200, 350]
+    purple: [200, 350]
+    blue: [950, 1200]
+    cyan: [950, 1200]
+    green: [950, 1200]
+    white: [950, 1200]
+    gray: [950, 1200]
+    black: [950, 1200]

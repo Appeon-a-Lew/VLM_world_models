@@ -1,0 +1,23 @@
+# Shortcut split (train): warm colors are heavy, cool colors are light.
+# Tests Proposal Question (iii): whether models learn causal dynamics or appearance shortcuts.
+base: sim_v2_train.yaml
+name: v2_shortcut_train
+
+scenario_probs:
+  push: 0.7
+  stack: 0.3
+
+objects:
+  color_density_map:
+    red: [950, 1200]
+    orange: [950, 1200]
+    yellow: [950, 1200]
+    pink: [950, 1200]
+    brown: [950, 1200]
+    purple: [950, 1200]
+    blue: [200, 350]
+    cyan: [200, 350]
+    green: [200, 350]
+    white: [200, 350]
+    gray: [200, 350]
+    black: [200, 350]

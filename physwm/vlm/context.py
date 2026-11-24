@@ -106,6 +106,14 @@ def obstacles(ep: Episode, t: float = 0.0) -> list[dict]:
 def action_context(ep: Episode) -> dict:
     """The frozen ctx3d action-context payload (pre-action, world frame)."""
     states = ep.state_at(0.0)
+    if ep.action.type == "drop":
+        return {
+            "target": ep.objects[ep.action.target].name,
+            "direction": "down",
+            "edge_distance_m": None,
+            "obstacles": [],
+            "drop_height_m": round(float(ep.action.drop_height_m), 3),
+        }
     return {
         "target": ep.objects[ep.action.target].name,
         "direction": ep.action.direction_label,

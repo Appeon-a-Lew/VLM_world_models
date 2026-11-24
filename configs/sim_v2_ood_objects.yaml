@@ -1,0 +1,14 @@
+# OOD shapes: capsule, cone, hexprism (never seen during training).
+base: sim_v2_train.yaml
+name: v2_ood_objects
+
+scenario_probs:
+  push: 0.5
+  stack: 0.25
+  drop: 0.25
+
+objects:
+  shapes: [capsule, cone, hexprism]
+
+stack:
+  shapes: [hexprism]

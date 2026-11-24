@@ -68,11 +68,22 @@ class ObjSample:
     pos: np.ndarray  # initial xyz (body origin = geometric centre)
     yaw: float
     mjcf_size: str  # geom size attribute (or "" for meshes)
+    is_dropped: bool = False
+    drop_height_m: float = 0.0
+    drop_over_id: int | None = None
 
 
 def _uniform(rng, lo_hi):
     lo, hi = lo_hi
     return float(rng.uniform(lo, hi))
+
+
+def _sample_density(rng, ocfg: dict, color: str) -> float:
+    """Sample density, optionally conditioned on color for shortcut-reversed splits."""
+    cmap = ocfg.get("color_density_map")
+    if cmap and color in cmap:
+        return _uniform(rng, cmap[color])
+    return _uniform(rng, ocfg["density"])
 
 
 def _sample_object(rng, ocfg: dict, shape: str, color: str) -> ObjSample:
@@ -97,7 +108,7 @@ def _sample_object(rng, ocfg: dict, shape: str, color: str) -> ObjSample:
         shape=shape,
         color=color,
         half_extents=np.array(ext),
-        density=_uniform(rng, ocfg["density"]),
+        density=_sample_density(rng, ocfg, color),
         friction=_uniform(rng, ocfg["friction"]),
         pos=np.zeros(3),
         yaw=float(rng.uniform(-np.pi, np.pi)),
@@ -105,8 +116,12 @@ def _sample_object(rng, ocfg: dict, shape: str, color: str) -> ObjSample:
     )
 
 
-def sample_objects(rng, cfg: dict, max_tries: int = 200) -> list[ObjSample]:
+def sample_objects(rng, cfg: dict, max_tries: int = 200, scenario: str = "push") -> list[ObjSample]:
     ocfg = cfg["objects"]
+    if scenario == "stack":
+        return _sample_stack_objects(rng, cfg, max_tries=max_tries)
+    if scenario == "drop":
+        return _sample_drop_objects(rng, cfg, max_tries=max_tries)
     n = int(rng.integers(ocfg["count"][0], ocfg["count"][1] + 1))
     colors = rng.choice(ocfg["colors"], size=n, replace=False)
     shapes = rng.choice(ocfg["shapes"], size=n, replace=True)
@@ -128,6 +143,116 @@ def sample_objects(rng, cfg: dict, max_tries: int = 200) -> list[ObjSample]:
                 break
         else:
             raise RuntimeError("placement failed")
+    return placed
+
+
+def _sample_stack_objects(rng, cfg: dict, max_tries: int = 200) -> list[ObjSample]:
+    """Sample a vertical stack of 2-3 flat-topped objects plus 0-1 bystander on the table."""
+    ocfg = cfg["objects"]
+    scfg = cfg.get("stack", {})
+    stack_shapes = [s for s in scfg.get("shapes", ocfg["shapes"]) if s in ("box", "cylinder", "hexprism")]
+    if not stack_shapes:
+        stack_shapes = ["box", "cylinder"]
+    lo_h, hi_h = scfg.get("height", [2, 3])
+    n_stack = int(rng.integers(lo_h, hi_h + 1))
+    n_extra = int(rng.integers(0, int(scfg.get("max_bystanders", 1)) + 1))
+    n_total = n_stack + n_extra
+    colors = rng.choice(ocfg["colors"], size=n_total, replace=False)
+
+    cx, cy = ocfg.get("region_center", [0.0, 0.0])
+    rx, ry = ocfg["region"]
+    base_xy = np.array([cx + rng.uniform(-rx * 0.75, rx * 0.75), cy + rng.uniform(-ry * 0.75, ry * 0.75)])
+
+    placed: list[ObjSample] = []
+    cur_z = 0.0
+    prev_xy = base_xy
+    prev_min_half = float("inf")
+    jitter_frac = float(scfg.get("xy_jitter_frac", 0.20))
+
+    # Build bottom-up, ensuring upper blocks are not vastly wider than their base.
+    stack_objs = [_sample_object(rng, ocfg, str(rng.choice(stack_shapes)), str(colors[k]))
+                  for k in range(n_stack)]
+    stack_objs.sort(key=lambda o: min(o.half_extents[0], o.half_extents[1]), reverse=True)
+    for k, o in enumerate(stack_objs):
+        if k == 0:
+            xy = base_xy.copy()
+        else:
+            max_shift = jitter_frac * min(prev_min_half, float(min(o.half_extents[0], o.half_extents[1])))
+            xy = prev_xy + rng.uniform(-max_shift, max_shift, size=2)
+        o.pos = np.array([xy[0], xy[1], cur_z + o.half_extents[2] + 0.002])
+        cur_z = float(o.pos[2] + o.half_extents[2])
+        prev_xy = xy
+        prev_min_half = float(min(o.half_extents[0], o.half_extents[1]))
+        placed.append(o)
+
+    # Optional bystander object(s) elsewhere on the table.
+    base_foot = max(float(np.hypot(o.half_extents[0], o.half_extents[1])) for o in placed)
+    for k in range(n_extra):
+        shape = str(rng.choice(ocfg["shapes"]))
+        o = _sample_object(rng, ocfg, shape, str(colors[n_stack + k]))
+        foot = float(np.hypot(o.half_extents[0], o.half_extents[1]))
+        for _ in range(max_tries):
+            p = np.array([cx + rng.uniform(-rx, rx), cy + rng.uniform(-ry, ry)])
+            ok_stack = np.linalg.norm(p - base_xy) > foot + base_foot + ocfg["min_gap"]
+            ok_others = all(
+                np.linalg.norm(p - q.pos[:2]) > foot + np.hypot(*q.half_extents[:2]) + ocfg["min_gap"]
+                for q in placed[n_stack:]
+            )
+            if ok_stack and ok_others:
+                o.pos = np.array([p[0], p[1], o.half_extents[2] + 0.002])
+                placed.append(o)
+                break
+        else:
+            raise RuntimeError("stack bystander placement failed")
+    return placed
+
+
+def _sample_drop_objects(rng, cfg: dict, max_tries: int = 200) -> list[ObjSample]:
+    """Sample 0-2 base objects on the table plus 1 suspended object to be dropped."""
+    ocfg = cfg["objects"]
+    dcfg = cfg.get("drop", {})
+    n_base = int(rng.integers(int(dcfg.get("min_base", 0)), int(dcfg.get("max_base", 2)) + 1))
+    colors = rng.choice(ocfg["colors"], size=n_base + 1, replace=False)
+    cx, cy = ocfg.get("region_center", [0.0, 0.0])
+    rx, ry = ocfg["region"]
+
+    placed: list[ObjSample] = []
+    for k in range(n_base):
+        o = _sample_object(rng, ocfg, str(rng.choice(ocfg["shapes"])), str(colors[k]))
+        foot = float(np.hypot(o.half_extents[0], o.half_extents[1]))
+        for _ in range(max_tries):
+            p = np.array([cx + rng.uniform(-rx, rx), cy + rng.uniform(-ry, ry)])
+            ok = all(
+                np.linalg.norm(p - q.pos[:2]) > foot + np.hypot(*q.half_extents[:2]) + ocfg["min_gap"]
+                for q in placed
+            )
+            if ok:
+                o.pos = np.array([p[0], p[1], o.half_extents[2] + 0.002])
+                placed.append(o)
+                break
+        else:
+            raise RuntimeError("drop base placement failed")
+
+    # Sample the dropped object: either over a base object (creating impact/toppling) or over open table.
+    drop_obj = _sample_object(rng, ocfg, str(rng.choice(ocfg["shapes"])), str(colors[n_base]))
+    drop_obj.is_dropped = True
+    drop_h = _uniform(rng, dcfg.get("height", [0.12, 0.30]))
+    over_prob = float(dcfg.get("over_object_prob", 0.65))
+    if placed and rng.uniform() < over_prob:
+        over_idx = int(rng.integers(len(placed)))
+        base = placed[over_idx]
+        # Offset slightly so impacts produce realistic glancing collisions and toppling.
+        offset_scale = float(dcfg.get("over_xy_jitter_frac", 0.55)) * float(min(base.half_extents[0], base.half_extents[1]))
+        xy = base.pos[:2] + rng.uniform(-offset_scale, offset_scale, size=2)
+        surface_z = float(base.pos[2] + base.half_extents[2])
+        drop_obj.drop_over_id = over_idx
+    else:
+        xy = np.array([cx + rng.uniform(-rx, rx), cy + rng.uniform(-ry, ry)])
+        surface_z = 0.0
+        drop_obj.drop_over_id = None
+    drop_obj.drop_height_m = drop_h
+    drop_obj.pos = np.array([xy[0], xy[1], surface_z + drop_h + drop_obj.half_extents[2]])
+    placed.append(drop_obj)
     return placed
 
 

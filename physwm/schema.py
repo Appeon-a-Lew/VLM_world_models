@@ -67,14 +67,15 @@ class ObjectState:
 
 @dataclass
 class Action:
-    type: str  # push | tilt
+    type: str  # push | tilt | drop
     target: int  # object id
-    direction_label: str  # camera-relative: left | right | away | toward
-    direction_world: list[float]  # unit vector in the table plane
-    impulse: float  # N*s, exact value used in simulation
+    direction_label: str  # camera-relative: left | right | away | toward | down
+    direction_world: list[float]  # unit vector in world coordinates
+    impulse: float  # N*s, exact value used in simulation (0 for pure drop)
     speed: float  # resulting initial speed of the target, m/s (impulse / mass)
     text: str  # natural-language action given to the model
     contact_offset_m: float = 0.0  # application point above centre of mass, in world z
+    drop_height_m: float = 0.0  # initial release height above landing surface, for drop actions
 
 
 @dataclass
@@ -92,6 +93,7 @@ class Episode:
     files: dict[str, str] = field(default_factory=dict)  # relative to the episode dir
     views: list[Camera] = field(default_factory=list)  # rendered cameras; views[0] == camera
     frame_times: list[float] = field(default_factory=lambda: [0.0, 1.0])  # rendered RGB/depth/seg
+    scenario: str = "push"  # push | stack | drop | tilt
 
     def __post_init__(self) -> None:
         # `camera` mirrors views[0] so single-view code keeps working; legacy metas supply

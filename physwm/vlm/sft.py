@@ -38,18 +38,38 @@ from pathlib import Path
 import numpy as np
 import torch
 import yaml
-from peft import LoraConfig, get_peft_model
 from torch.utils.data import DataLoader, Dataset
-from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
 from physwm.eval.metrics import NEXT_FRAME_TASK, task_time
 from physwm.schema import load_split
 from physwm.vlm.pe import (PE_LR_SCALE, frame_token_xyz, image_grid_rows, install_pe,
                            pe_param_groups, save_pe)
-from physwm.vlm.prompts import (IDP_TASK, IDP_TIME, build_messages, idp_frame, input_images,
-                                prompt_text, target_text)
+from physwm.vlm.prompts import (CF_TASK, CTX_TASK, IDP_TASK, IDP_TIME, build_messages,
+                                cf_prompt_text, idp_frame, input_images, prompt_text, target_text)
 
 ASSISTANT_HEADER = "<|im_start|>assistant\n"
+
+
+def _load_cf_pairs(items: list[tuple[Path, Episode]]) -> list[tuple[Path, Episode, Path, Episode, str]]:
+    """Build (base_dir, base_ep, var_dir, var_ep, variant) pairs from matched counterfactual episodes."""
+    by_family: dict[str, dict[str, tuple[Path, Episode]]] = {}
+    for d, ep in items:
+        cf_path = d / "counterfactual.json"
+        if not cf_path.exists():
+            continue
+        meta = json.loads(cf_path.read_text())
+        by_family.setdefault(meta["family_id"], {})[meta["variant"]] = (d, ep)
+    pairs = []
+    for fid in sorted(by_family):
+        fam = by_family[fid]
+        if "original" not in fam:
+            continue
+        base_d, base_ep = fam["original"]
+        for variant, (var_d, var_ep) in sorted(fam.items()):
+            if variant == "original":
+                continue
+            pairs.append((base_d, base_ep, var_d, var_ep, variant))
+    return pairs
 
 
 def parse_indices(value, default):
@@ -63,20 +83,22 @@ def parse_indices(value, default):
 
 class SFTData(Dataset):
     def __init__(self, items, tasks, frames=(0,), views=(0,), style: str = "center",
-                 processor=None, include_action: bool = True):
+                 processor=None, include_action: bool = True, oracle_context: bool = False):
         self.frames = list(frames)
         self.views = list(views)
         self.pairs = [(f, v) for f in self.frames for v in self.views]
         self.style = style
         self.include_action = include_action
+        self.oracle_context = oracle_context
         self.processor = processor
         self.merge = int(processor.image_processor.merge_size) if processor is not None else 2
         self._grid_cache: dict = {}
-        # Task N needs a stored frame after the last input frame; drop episodes whose inputs
-        # already cover every stored frame instead of failing the run.
         self.samples = []
+        self._cf_extra: dict[int, tuple] = {}
         for d, ep in items:
             for t in tasks:
+                if t == CF_TASK:
+                    continue
                 if t == NEXT_FRAME_TASK:
                     try:
                         task_time(ep, t, self.frames)
@@ -89,14 +111,16 @@ class SFTData(Dataset):
                     except (KeyError, ValueError):
                         continue
                 self.samples.append((d, ep, t))
+        if CF_TASK in tasks:
+            for base_d, base_ep, var_d, var_ep, variant in _load_cf_pairs(items):
+                self._cf_extra[len(self.samples)] = (base_ep, variant)
+                self.samples.append((var_d, var_ep, CF_TASK))
 
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, i):
         d, ep, task = self.samples[i]
-        # Task I always reads the fixed pre-action + early post-action frames, regardless of
-        # the arm's --frames setting (research/PREREG.md: fixed times, so no strength leak).
         frames = (0, idp_frame(ep)) if task == IDP_TASK else self.frames
         pairs = [(f, v) for f in frames for v in self.views]
         images = input_images(d, ep, frames, self.views)
@@ -107,13 +131,18 @@ class SFTData(Dataset):
             for (f, v), grid in zip(pairs, grids)
         ]
         xyz = torch.cat(per_image) if per_image else torch.zeros(0, 3)
+        if task == CF_TASK:
+            base_ep, variant = self._cf_extra[i]
+            p_text = cf_prompt_text(base_ep, ep, variant, style=self.style, frames=tuple(frames))
+            t_text = target_text(ep, "B", self.style, tuple(frames))
+        else:
+            p_text = prompt_text(ep, task, self.style, tuple(frames),
+                                 include_action=self.include_action,
+                                 oracle_context=self.oracle_context)
+            t_text = target_text(ep, task, self.style, tuple(frames))
         return {
             "task": task,
-            "messages": build_messages(
-                prompt_text(ep, task, self.style, frames, include_action=self.include_action),
-                images,
-                target_text(ep, task, self.style, frames),
-            ),
+            "messages": build_messages(p_text, images, t_text),
             "xyz": xyz,
             "grid": grids,
         }
@@ -173,11 +202,16 @@ def main():
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--frames", default=None, help="comma list of frame indices, e.g. 0,1,2")
     ap.add_argument("--views", default=None, help="comma list of view indices, e.g. 0")
-    ap.add_argument("--style", default=None, choices=["center", "box3d", "chain3d", "ctx3d"])
+    ap.add_argument("--style", default=None,
+                    choices=["center", "box3d", "chain3d", "ctx3d", "direct", "rollout"])
     ap.add_argument("--no-pe", action="store_true", help="train without the xyz PE (B5 ablation)")
     ap.add_argument("--no-action", action="store_true", help="omit action text from prompt (infer from frames)")
+    ap.add_argument("--oracle-context", action="store_true",
+                    help="inject GT physical context into training prompts (for PCB reasoner training)")
+    ap.add_argument("--extra-splits", default=None,
+                    help="optional comma list of extra splits (e.g. matched counterfactual train split) to mix in")
     ap.add_argument("--data", default=None, help="override the data root from the config")
-    ap.add_argument("--tasks", default=None, help="comma list of tasks, e.g. A,B,N")
+    ap.add_argument("--tasks", default=None, help="comma list of tasks, e.g. A,B,CF or C")
     ap.add_argument("--num-workers", type=int, default=None, help="override config num_workers")
     ap.add_argument("--max-steps", type=int, default=None,
                     help="exact optimizer-step target for matched-steps arm comparisons "
@@ -208,19 +242,21 @@ def main():
     style = args.style or cfg.get("style", "center")
     use_pe = not args.no_pe
     include_action = False if args.no_action else bool(cfg.get("include_action", True))
-    cfg.update(frames=frames, views=views, style=style, pe=use_pe, include_action=include_action)
+    oracle_context = bool(args.oracle_context or cfg.get("oracle_context", False))
+    cfg.update(frames=frames, views=views, style=style, pe=use_pe,
+               include_action=include_action, oracle_context=oracle_context)
     items = load_split(cfg["data"], cfg["train_split"])[: args.limit]
+    if args.extra_splits:
+        for sp in [s.strip() for s in args.extra_splits.split(",") if s.strip()]:
+            items.extend(load_split(cfg["data"], sp)[: args.limit])
     action_counts = Counter(ep.action.type for _, ep in items)
     if "expect_action_types" in cfg:
         expected = set(cfg["expect_action_types"])
         if set(action_counts) != expected:
             raise ValueError(f"training action types {dict(action_counts)} do not match {sorted(expected)}")
     if args.plan:
-        # Matched-steps pinning (research/PREREG.md): the launcher plans every arm before
-        # training any of them and pins the shared step target from these counts. No model,
-        # no GPU, nothing written.
         ds = SFTData(items, cfg["tasks"], frames, views, style, None,
-                     include_action=include_action)
+                     include_action=include_action, oracle_context=oracle_context)
         if not len(ds):
             raise ValueError("training dataset is empty")
         counts: dict = {}
@@ -249,6 +285,9 @@ def main():
     random.seed(cfg["seed"])
     np.random.seed(cfg["seed"])
 
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+
     processor = AutoProcessor.from_pretrained(cfg["model"])
     processor.tokenizer.padding_side = "right"
     model = Qwen3VLForConditionalGeneration.from_pretrained(
@@ -273,7 +312,8 @@ def main():
         pe.float().to("cuda")
         print(f"xyz PE: hidden={pe.hidden}, lr={cfg['lr'] * PE_LR_SCALE:.1e} (50x base)")
 
-    ds = SFTData(items, cfg["tasks"], frames, views, style, processor, include_action=include_action)
+    ds = SFTData(items, cfg["tasks"], frames, views, style, processor,
+                 include_action=include_action, oracle_context=oracle_context)
     if not len(ds):
         raise ValueError("training dataset is empty")
     collate = Collator(processor)
@@ -287,9 +327,6 @@ def main():
     accum = cfg["grad_accum"]
     total_steps = max(1, math.ceil(len(dl) * cfg["epochs"] / accum))
     if cfg.get("max_steps"):
-        # Exact target (matched-steps rule, research/PREREG.md): a count below the natural
-        # schedule caps the run, one above extends it. Pin the shared count via --plan
-        # before training any arm; the launcher pins the max natural count across arms.
         want = max(1, int(cfg["max_steps"]))
         if want > total_steps:
             print(f"extending natural schedule ({total_steps} steps) to the pinned {want}")

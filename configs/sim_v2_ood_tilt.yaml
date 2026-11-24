@@ -1,0 +1,13 @@
+# Held-out OOD action family: high-contact tilts (never seen during push/stack/drop training).
+base: sim_v2_train.yaml
+name: v2_ood_tilt
+
+scenario_probs:
+  tilt: 1.0
+
+objects:
+  shapes: [box, cylinder]
+  aspect: [1.0, 2.4]
+
+tilt:
+  contact_height_fraction: [0.55, 0.92]

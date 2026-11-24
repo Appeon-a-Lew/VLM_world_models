@@ -14,11 +14,11 @@ import numpy as np
 from PIL import Image
 
 from physwm import geometry as G
-from physwm.schema import Episode, ObjectSpec
+from physwm.schema import FRAME_KINDS, Episode, ObjectSpec, frame_file_name, frame_key
 from physwm.sim.generate import generation_identity, prepare_split
 from physwm.sim.push import (EpisodeData, Rejected, _apply_impulse, _camera_xml,
-                             _impulse_action, _sample_camera, _sample_contact_offset,
-                             _sample_push, _states, validate_timing)
+                             _choose_scenario, _impulse_action, _sample_camera,
+                             _sample_contact_offset, _sample_push, _states, validate_timing)
 from physwm.sim.render import CameraRenderer
 from physwm.sim.scene import COLORS, SHAPE_NOUN, build_mjcf, load_config, sample_objects
 
@@ -42,7 +42,11 @@ def _prepare(cfg, seed):
     s = cfg["sim"]
     for _ in range(20):
         try:
-            objs = sample_objects(rng, cfg)
+            scenario = _choose_scenario(rng, cfg)
+            if scenario == "drop":
+                # Impulse counterfactuals (reverse/half/double) apply to impulse scenarios only.
+                scenario = "push"
+            objs = sample_objects(rng, cfg, scenario=scenario)
             lookat = np.r_[cfg["objects"].get("region_center", [0., 0.]), 0.]
             cam, T = _sample_camera(rng, cfg, lookat)
             table = list(rng.uniform(.55, .85) * np.array([1., .85, .65])) + [1.]
@@ -71,8 +75,8 @@ def _prepare(cfg, seed):
             target = int(rng.integers(len(objs)))
             xy = np.array([st.pos[:2] for st in states])
             label, direction, speed = _sample_push(rng, cfg, T, xy[target], np.delete(xy, target, axis=0))
-            offset = _sample_contact_offset(rng, cfg, specs[target])
-            return m, d, xml, cam, T, ids, up, shapes, specs, target, label, direction, speed, offset
+            offset = _sample_contact_offset(rng, cfg, specs[target], scenario=scenario)
+            return m, d, xml, cam, T, ids, up, shapes, specs, target, label, direction, speed, offset, scenario
         except (Rejected, RuntimeError):
             continue
     raise RuntimeError(f"seed {seed}: no valid scene after 20 attempts")
@@ -91,11 +95,12 @@ def simulate_family(cfg, seed, split):
     if split != family_split(seed):
         raise ValueError(f"seed {seed} belongs to {family_split(seed)}, not {split}")
     validate_timing(cfg["sim"])
-    m, d, xml, cam, T, ids, up, shapes, specs, target, label, direction, speed, offset = _prepare(cfg, seed)
+    m, d, xml, cam, T, ids, up, shapes, specs, target, label, direction, speed, offset, scenario = _prepare(cfg, seed)
     initial = _snapshot(m, d)
     state_hash, model_hash = _hash(initial.tobytes()), _hash(xml.encode())
     original_rgba = m.geom_rgba.copy()
     original_cam_pos, original_cam_quat = m.cam_pos.copy(), m.cam_quat.copy()
+    frame_times = [float(t) for t in cfg["sim"]["frame_times"]]
     results = Family()
     results.model_xml = xml
     results.initial_state = initial.copy()
@@ -147,13 +152,15 @@ def simulate_family(cfg, seed, split):
         s0 = _states(m, d, ids, up, shapes, cfg["table"]["half_size"])
         action = _impulse_action(variant_specs[target], vlabel, vdir, vspeed, offset)
         rend = CameraRenderer(m, cam.width, cam.height)
+        rgb, depth, seg = {}, {}, {}
         try:
-            rgb0, depth0, seg0 = rend.rgb(d), rend.depth(d), rend.seg(d)
+            rgb[(0, 0)], depth[(0, 0)], seg[(0, 0)] = rend.rgb(d), rend.depth(d), rend.seg(d)
             _apply_impulse(m, d, ids[target], action)
             s = cfg["sim"]
             every = round(1 / (s["traj_hz"] * s["timestep"]))
             traj_t, pos, quat = [0.], [d.xpos[ids].copy()], [d.xquat[ids].copy()]
-            states, rgb1 = [s0], None
+            states = [s0]
+            pending = {k: ft for k, ft in enumerate(frame_times) if ft > 0}
             for k in range(1, round(s["horizon"] / s["timestep"]) + 1):
                 mujoco.mj_step(m, d)
                 t = k * s["timestep"]
@@ -164,18 +171,25 @@ def simulate_family(cfg, seed, split):
                     traj_t.append(t); pos.append(d.xpos[ids].copy()); quat.append(d.xquat[ids].copy())
                 if store:
                     states.append(_states(m, d, ids, up, shapes, cfg["table"]["half_size"]))
-                    if abs(t - 1.) < 1e-9:
-                        rgb1 = rend.rgb(d)
+                for frame, ft in list(pending.items()):
+                    if abs(t - ft) < 1e-9:
+                        rgb[(0, frame)] = rend.rgb(d)
+                        depth[(0, frame)] = rend.depth(d)
+                        seg[(0, frame)] = rend.seg(d)
+                        del pending[frame]
         finally:
             rend.close()
         episode_id = f"{split}_{seed:07d}_{variant}"
+        files = {"traj": "traj.npz"}
+        for frame in range(len(frame_times)):
+            for kind in FRAME_KINDS:
+                files[frame_key(kind, 0, frame)] = frame_file_name(kind, 0, frame)
         ep = Episode(episode_id=episode_id, split=split, config=cfg["name"], seed=seed,
                      table_half_size=list(cfg["table"]["half_size"]), objects=variant_specs, camera=variant_cam,
-                     action=action, times=list(s["store_times"]), states=states,
-                     files={"rgb_t0":"rgb_t0.png", "rgb_t1":"rgb_t1.png", "depth_t0":"depth_t0.npz", "seg_t0":"seg_t0.png", "traj":"traj.npz"})
-        data = EpisodeData(episode=ep, rgb={(0, 0): rgb0, (0, 1): rgb1}, depth={(0, 0): depth0},
-                           seg={(0, 0): seg0}, traj_t=np.array(traj_t), traj_pos=np.array(pos),
-                           traj_quat=np.array(quat))
+                     action=action, times=list(s["store_times"]), states=states, files=files,
+                     views=[variant_cam], frame_times=frame_times, scenario=scenario)
+        data = EpisodeData(episode=ep, rgb=rgb, depth=depth, seg=seg,
+                           traj_t=np.array(traj_t), traj_pos=np.array(pos), traj_quat=np.array(quat))
         if variant in ("recolor", "elevation"):
             base = results["original"][0]
             if not (np.array_equal(data.traj_pos, base.traj_pos) and np.array_equal(data.traj_quat, base.traj_quat)):
@@ -234,12 +248,16 @@ def main():
                 if json.loads((path / "meta.json").read_text()) != data.episode.to_dict():
                     raise ValueError(f"episode identity mismatch: {path}")
             path.mkdir(parents=True, exist_ok=True)
-            for name, image in (("rgb_t0.png", data.rgb[(0, 0)]), ("rgb_t1.png", data.rgb[(0, 1)]),
-                                ("seg_t0.png", data.seg[(0, 0)])):
-                if not (path / name).exists():
-                    Image.fromarray(image).save(path / name)
-            if not (path / "depth_t0.npz").exists():
-                np.savez_compressed(path / "depth_t0.npz", depth=data.depth[(0, 0)].astype(np.float16))
+            for view, frame in data.rgb:
+                rgb_name = frame_file_name("rgb", view, frame)
+                seg_name = frame_file_name("seg", view, frame)
+                depth_name = frame_file_name("depth", view, frame)
+                if not (path / rgb_name).exists():
+                    Image.fromarray(data.rgb[(view, frame)]).save(path / rgb_name)
+                if not (path / seg_name).exists():
+                    Image.fromarray(data.seg[(view, frame)]).save(path / seg_name)
+                if not (path / depth_name).exists():
+                    np.savez_compressed(path / depth_name, depth=data.depth[(view, frame)].astype(np.float16))
             if not (path / "traj.npz").exists():
                 np.savez_compressed(path / "traj.npz", t=data.traj_t, pos=data.traj_pos, quat=data.traj_quat)
             if variant == "original":

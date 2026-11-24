@@ -10,6 +10,9 @@ import json
 import math
 import re
 
+import numpy as np
+
+from physwm import geometry as G
 from physwm.schema import Episode
 
 _SYNONYMS = {"sphere": "ball", "cube": "box"}
@@ -301,3 +304,189 @@ def parse_idp(text: str, ep: Episode) -> tuple[dict | None, bool]:
     if oid is None or direction not in _IDP_DIRECTIONS or strength not in _IDP_STRENGTHS:
         return None, False
     return {"target": oid, "direction": direction, "strength": strength}, True
+
+
+def _bool_val(v) -> bool | None:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s == "true":
+            return True
+        if s == "false":
+            return False
+    return None
+
+
+def parse_direct(text: str, ep: Episode) -> dict:
+    """Parse ``direct`` JSON list with center, extents, on_table, toppled."""
+    by_name = {_norm(o.name): o.id for o in ep.objects}
+    centres: dict[str, list[float] | None] = {str(o.id): None for o in ep.objects}
+    extents: dict[str, list[float] | None] = {str(o.id): None for o in ep.objects}
+    on_table: dict[str, bool | None] = {str(o.id): None for o in ep.objects}
+    toppled: dict[str, bool | None] = {str(o.id): None for o in ep.objects}
+    cleaned = re.sub(r"```(?:json)?", "", text)
+    lo, hi = cleaned.find("["), cleaned.rfind("]")
+    parsed_json = False
+    if lo != -1 and hi > lo:
+        try:
+            data = json.loads(cleaned[lo:hi + 1])
+            if isinstance(data, dict):
+                data = [data]
+            if isinstance(data, list):
+                parsed_json = True
+                for e in data:
+                    if not isinstance(e, dict) or "label" not in e:
+                        continue
+                    oid = by_name.get(_norm(str(e["label"])))
+                    if oid is None:
+                        continue
+                    k = str(oid)
+                    c = _finite3(e.get("center", e.get("bbox_3d")) or [])
+                    ex = _finite3(e.get("extents") or [])
+                    ot = _bool_val(e.get("on_table"))
+                    tp = _bool_val(e.get("toppled"))
+                    if c is not None and centres[k] is None:
+                        centres[k] = c
+                    if ex is not None and extents[k] is None:
+                        extents[k] = ex
+                    if ot is not None and on_table[k] is None:
+                        on_table[k] = ot
+                    if tp is not None and toppled[k] is None:
+                        toppled[k] = tp
+        except (json.JSONDecodeError, ValueError, TypeError):
+            pass
+    if not parsed_json:
+        c2, e2, _ = parse_box3d(text, ep)
+        centres, extents = c2, e2
+    return {
+        "objects": centres,
+        "extents": extents,
+        "on_table": on_table,
+        "toppled": toppled,
+        "parsed": any(v is not None for v in centres.values()),
+    }
+
+
+def parse_rollout(text: str, ep: Episode, oracle_t0: bool = False) -> dict:
+    """Parse ``rollout`` JSON: current boxes/support + upright multi-step deltas/flags.
+
+    Reconstructs camera-frame final ``objects`` from ``current`` + final upright ``delta``.
+    If ``oracle_t0=True``, anchors the reconstruction to GT t=0 centres (isolating dynamics
+    error from initial localization error).
+    """
+    by_name = {_norm(o.name): o.id for o in ep.objects}
+    cleaned = re.sub(r"```(?:json)?", "", text)
+    lo, hi = cleaned.find("{"), cleaned.rfind("}")
+    data = None
+    if lo != -1 and hi > lo:
+        try:
+            loaded = json.loads(cleaned[lo:hi + 1])
+            if isinstance(loaded, dict):
+                data = loaded
+        except (json.JSONDecodeError, ValueError, TypeError):
+            pass
+
+    cur_c: dict[str, list[float] | None] = {str(o.id): None for o in ep.objects}
+    cur_e: dict[str, list[float] | None] = {str(o.id): None for o in ep.objects}
+    support: dict[str, str] = {}
+    steps_out: dict[str, dict] = {}
+
+    if isinstance(data, dict):
+        if isinstance(data.get("current"), list):
+            for e in data["current"]:
+                if not isinstance(e, dict) or "label" not in e:
+                    continue
+                oid = by_name.get(_norm(str(e["label"])))
+                if oid is None:
+                    continue
+                k = str(oid)
+                c = _finite3(e.get("center") or [])
+                ex = _finite3(e.get("extents") or [])
+                if c is not None and cur_c[k] is None:
+                    cur_c[k] = c
+                if ex is not None and cur_e[k] is None:
+                    cur_e[k] = ex
+                if isinstance(e.get("support"), str) and k not in support:
+                    support[k] = e["support"].strip().lower()
+
+        raw_steps = data.get("steps")
+        if isinstance(raw_steps, dict):
+            parsed_ts = []
+            for t_key, items in raw_steps.items():
+                try:
+                    tf = float(t_key)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(items, list):
+                    continue
+                parsed_ts.append((tf, str(t_key), items))
+            for tf, t_key, items in sorted(parsed_ts, key=lambda x: x[0]):
+                d_map: dict[str, list[float] | None] = {str(o.id): None for o in ep.objects}
+                ot_map: dict[str, bool | None] = {str(o.id): None for o in ep.objects}
+                tp_map: dict[str, bool | None] = {str(o.id): None for o in ep.objects}
+                for e in items:
+                    if not isinstance(e, dict) or "label" not in e:
+                        continue
+                    oid = by_name.get(_norm(str(e["label"])))
+                    if oid is None:
+                        continue
+                    k = str(oid)
+                    dv = _finite3(e.get("delta") or [])
+                    if dv is not None and d_map[k] is None:
+                        d_map[k] = dv
+                    ot = _bool_val(e.get("on_table"))
+                    tp = _bool_val(e.get("toppled"))
+                    if ot is not None and ot_map[k] is None:
+                        ot_map[k] = ot
+                    if tp is not None and tp_map[k] is None:
+                        tp_map[k] = tp
+                steps_out[t_key] = {"delta": d_map, "on_table": ot_map, "toppled": tp_map}
+
+    # Reconstruct final camera-frame centres from current + last step upright delta.
+    fut_c: dict[str, list[float] | None] = {str(o.id): None for o in ep.objects}
+    final_delta: dict[str, list[float] | None] = {str(o.id): None for o in ep.objects}
+    on_table: dict[str, bool | None] = {str(o.id): None for o in ep.objects}
+    toppled: dict[str, bool | None] = {str(o.id): None for o in ep.objects}
+
+    gt0_cam = G.world_to_cam([s.pos for s in ep.state_at(0.0)], ep.camera.cam2world)
+    if steps_out:
+        last_key = sorted(steps_out.keys(), key=lambda s: float(s))[-1]
+        last = steps_out[last_key]
+        final_delta = last["delta"]
+        on_table = last["on_table"]
+        toppled = last["toppled"]
+        for i, o in enumerate(ep.objects):
+            k = str(o.id)
+            anchor = gt0_cam[i] if oracle_t0 else (np.asarray(cur_c[k], float) if cur_c[k] is not None else None)
+            if anchor is not None and final_delta[k] is not None:
+                dp_cam = G.ego_delta_to_cam(final_delta[k], ep.camera.cam2world)
+                fut_c[k] = (anchor + dp_cam).tolist()
+
+    return {
+        "current_objects": cur_c,
+        "current_extents": cur_e,
+        "objects": fut_c,
+        "extents": cur_e,
+        "delta_ego": final_delta,
+        "on_table": on_table,
+        "toppled": toppled,
+        "support": support or None,
+        "steps": steps_out,
+        "parsed_cur": any(v is not None for v in cur_c.values()),
+        "parsed": any(v is not None for v in fut_c.values()),
+    }
+
+
+def parse_pcb_context(text: str) -> dict | None:
+    """Parse Task C modular PCB output: {"support": {...}, "action_context": {...}}."""
+    cleaned = re.sub(r"```(?:json)?", "", text)
+    lo, hi = cleaned.find("{"), cleaned.rfind("}")
+    if lo != -1 and hi > lo:
+        try:
+            loaded = json.loads(cleaned[lo:hi + 1])
+            if isinstance(loaded, dict) and ("support" in loaded or "action_context" in loaded):
+                return loaded
+        except (json.JSONDecodeError, ValueError, TypeError):
+            pass
+    return None

@@ -1,0 +1,10 @@
+# OOD forces: weak and strong impulses outside training range (on push + stack).
+base: sim_v2_train.yaml
+name: v2_ood_forces
+
+scenario_probs:
+  push: 0.6
+  stack: 0.4
+
+push:
+  speed_choices: [[0.08, 0.25], [2.0, 2.8]]

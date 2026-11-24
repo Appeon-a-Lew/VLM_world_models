@@ -18,7 +18,19 @@ DIRECTION_PHRASE = {
     "right": "to the right",
     "away": "away from the camera",
     "toward": "toward the camera",
+    "down": "downward",
 }
+
+
+def _choose_scenario(rng, cfg: dict) -> str:
+    """Sample scenario type ('push' | 'stack' | 'drop' | 'tilt') from config."""
+    probs = cfg.get("scenario_probs")
+    if not probs:
+        return "tilt" if "tilt" in cfg else "push"
+    keys = list(probs.keys())
+    weights = np.asarray([float(probs[k]) for k in keys], dtype=float)
+    weights /= weights.sum()
+    return str(rng.choice(keys, p=weights))
 
 
 class Rejected(Exception):
@@ -108,13 +120,25 @@ def _sample_push(rng, cfg: dict, T: np.ndarray, target_xy, other_xy) -> tuple[st
     return label, direction, float(rng.uniform(lo, hi))
 
 
-def _sample_contact_offset(rng, cfg: dict, target: ObjectSpec) -> float:
-    if "tilt" not in cfg:
+def _sample_contact_offset(rng, cfg: dict, target: ObjectSpec, scenario: str = "push") -> float:
+    if scenario != "tilt" and "tilt" not in cfg:
         return 0.0
-    lo, hi = cfg["tilt"]["contact_height_fraction"]
+    tcfg = cfg.get("tilt", {"contact_height_fraction": [0.45, 0.90]})
+    lo, hi = tcfg["contact_height_fraction"]
     if not 0 < lo <= hi <= 1:
         raise ValueError("tilt contact-height fractions must lie in (0, 1]")
     return float(target.half_extents[2] * rng.uniform(lo, hi))
+
+
+def _drop_action(target: ObjectSpec, drop_obj, specs: list[ObjectSpec]) -> Action:
+    surface = (f"the {specs[drop_obj.drop_over_id].name}"
+               if drop_obj.drop_over_id is not None else "the table")
+    text = f"Drop the {target.name} from {drop_obj.drop_height_m:.2f} m above {surface}."
+    return Action(
+        type="drop", target=target.id, direction_label="down",
+        direction_world=[0.0, 0.0, -1.0], impulse=0.0, speed=0.0,
+        text=text, contact_offset_m=0.0, drop_height_m=float(drop_obj.drop_height_m),
+    )
 
 
 def _impulse_action(target: ObjectSpec, label: str, direction: np.ndarray, speed: float,
@@ -130,6 +154,8 @@ def _impulse_action(target: ObjectSpec, label: str, direction: np.ndarray, speed
 
 
 def _apply_impulse(model, data, body: int, action: Action) -> None:
+    if action.type == "drop":
+        return
     direction = np.asarray(action.direction_world)
     if action.contact_offset_m == 0.0:
         dof = model.jnt_dofadr[model.body_jntadr[body]]
@@ -144,6 +170,28 @@ def _apply_impulse(model, data, body: int, action: Action) -> None:
     delta_velocity = np.empty_like(momentum)
     mujoco.mj_solveM(model, data, delta_velocity, momentum)
     data.qvel[:] += delta_velocity[0]
+
+
+def _settle_scene(m, d, body_ids, drop_ids: list[int], n_settle: int) -> None:
+    """Settle resting objects while holding any to-be-dropped objects frozen at release pose."""
+    mujoco.mj_forward(m, d)
+    if not drop_ids:
+        mujoco.mj_step(m, d, nstep=n_settle)
+    else:
+        pinned = []
+        for idx in drop_ids:
+            j = m.body_jntadr[body_ids[idx]]
+            qadr, vadr = m.jnt_qposadr[j], m.jnt_dofadr[j]
+            pinned.append((qadr, vadr, d.qpos[qadr:qadr + 7].copy()))
+        for _ in range(n_settle):
+            mujoco.mj_step(m, d)
+            for qadr, vadr, q0 in pinned:
+                d.qpos[qadr:qadr + 7] = q0
+                d.qvel[vadr:vadr + 6] = 0.0
+    if np.abs(d.qvel).max() > 0.05:
+        raise Rejected("did not settle")
+    d.qvel[:] = 0
+    mujoco.mj_forward(m, d)
 
 
 def _states(m, d, body_ids, up_local, shapes, table_half) -> list[ObjectState]:
@@ -203,8 +251,9 @@ def validate_timing(s: dict) -> None:
 
 
 def _simulate_once(rng, cfg: dict, seed: int, split: str) -> EpisodeData:
+    scenario = _choose_scenario(rng, cfg)
     try:
-        objs = sample_objects(rng, cfg)
+        objs = sample_objects(rng, cfg, scenario=scenario)
     except RuntimeError as e:
         raise Rejected(str(e))
     lookat = np.r_[cfg["objects"].get("region_center", [0.0, 0.0]), 0.0]
@@ -221,19 +270,15 @@ def _simulate_once(rng, cfg: dict, seed: int, split: str) -> EpisodeData:
     d = mujoco.MjData(m)
     body_ids = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, f"obj{i}") for i in range(len(objs))]
     table_half = cfg["table"]["half_size"]
+    drop_ids = [i for i, o in enumerate(objs) if o.is_dropped]
 
     # settle
-    mujoco.mj_forward(m, d)
-    mujoco.mj_step(m, d, nstep=int(round(s["settle"] / s["timestep"])))
-    if np.abs(d.qvel).max() > 0.05:
-        raise Rejected("did not settle")
-    d.qvel[:] = 0
-    mujoco.mj_forward(m, d)
+    _settle_scene(m, d, body_ids, drop_ids, int(round(s["settle"] / s["timestep"])))
     # Use the canonical body up-axis: redefining 'up' after settling hides already toppled objects.
     up_local = [np.array([0, 0, 1.0]) for b in body_ids]
     shapes = [o.shape for o in objs]
     s0 = _states(m, d, body_ids, up_local, shapes, table_half)
-    if any(st.toppled or not st.on_table for st in s0):
+    if any(st.toppled or (not st.on_table and i not in drop_ids) for i, st in enumerate(s0)):
         raise Rejected("unstable rest pose")
 
     specs = [
@@ -246,11 +291,15 @@ def _simulate_once(rng, cfg: dict, seed: int, split: str) -> EpisodeData:
     ]
 
     # action
-    target = int(rng.integers(len(objs)))
-    xy = np.array([st.pos[:2] for st in s0])
-    label, direction, speed = _sample_push(rng, cfg, T, xy[target], np.delete(xy, target, axis=0))
-    offset = _sample_contact_offset(rng, cfg, specs[target])
-    action = _impulse_action(specs[target], label, direction, speed, offset)
+    if scenario == "drop":
+        target = drop_ids[0]
+        action = _drop_action(specs[target], objs[target], specs)
+    else:
+        target = int(rng.integers(len(objs)))
+        xy = np.array([st.pos[:2] for st in s0])
+        label, direction, speed = _sample_push(rng, cfg, T, xy[target], np.delete(xy, target, axis=0))
+        offset = _sample_contact_offset(rng, cfg, specs[target], scenario=scenario)
+        action = _impulse_action(specs[target], label, direction, speed, offset)
 
     # observations at every configured view and frame time (frame 0 is before the push)
     frame_times = [float(t) for t in s["frame_times"]]
@@ -308,7 +357,7 @@ def _simulate_once(rng, cfg: dict, seed: int, split: str) -> EpisodeData:
         episode_id=f"{split}_{seed:07d}", split=split, config=cfg["name"], seed=int(seed),
         table_half_size=list(table_half), objects=specs, camera=cam, action=action,
         times=list(store_times), states=states, files=files,
-        views=cams, frame_times=frame_times,
+        views=cams, frame_times=frame_times, scenario=scenario,
     )
     return EpisodeData(
         episode=ep, rgb=rgb, depth=depth, seg=seg,

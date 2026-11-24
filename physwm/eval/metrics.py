@@ -77,6 +77,9 @@ def per_object_rows(pred: dict, ep: Episode) -> list[dict]:
     t = task_time(ep, pred["task"], tuple(pred.get("frames", (0,)) or (0,)))
     gt = gt_centers_cam(ep, t)
     gt0 = gt_centers_cam(ep, 0.0)
+    st_t = ep.state_at(t)
+    pred_toppled = pred.get("toppled") or {}
+    pred_on_table = pred.get("on_table") or {}
     rows = []
     for i in range(len(ep.objects)):
         p = pred.get("objects", {}).get(str(i))
@@ -86,12 +89,19 @@ def per_object_rows(pred: dict, ep: Episode) -> list[dict]:
         except (TypeError, ValueError):
             valid = False
         err = float(np.linalg.norm(xyz - gt[i])) if valid else MISSING_PENALTY
+        ptp = pred_toppled.get(str(i))
+        pot = pred_on_table.get(str(i))
         rows.append({
             "err": err,
             "err_static": float(np.linalg.norm(gt0[i] - gt[i])),
             "missing": not valid,
             "target": i == ep.action.target,
             "moved": float(np.linalg.norm(gt[i] - gt0[i])) > MOVED_THRESH,
+            "gt_toppled": bool(st_t[i].toppled),
+            "pred_toppled": ptp if isinstance(ptp, bool) else None,
+            "gt_on_table": bool(st_t[i].on_table),
+            "pred_on_table": pot if isinstance(pot, bool) else None,
+            "scenario": ep.scenario,
         })
     return rows
 
@@ -111,6 +121,20 @@ def validate_coverage(preds: list[dict], episodes: dict[str, Episode], tasks: tu
         seen.add(key)
     if seen != expected:
         raise ValueError(f"incomplete prediction coverage: {len(expected - seen)} episode/task records missing")
+
+
+def _binary_metrics(rows: list[dict], gt_key: str, pred_key: str) -> tuple[float, float]:
+    """Accuracy and positive-class F1 over rows with non-None boolean predictions."""
+    scored = [(r[gt_key], r[pred_key]) for r in rows if r[pred_key] is not None]
+    if not scored:
+        return float("nan"), float("nan")
+    acc = float(np.mean([g == p for g, p in scored]))
+    tp = sum(1 for g, p in scored if g and p)
+    fp = sum(1 for g, p in scored if (not g) and p)
+    fn = sum(1 for g, p in scored if g and (not p))
+    denom = 2 * tp + fp + fn
+    f1 = float(2 * tp / denom) if denom > 0 else float("nan")
+    return acc, f1
 
 
 def summarize(preds: list[dict], episodes: dict[str, Episode]) -> list[dict]:
@@ -136,9 +160,13 @@ def summarize(preds: list[dict], episodes: dict[str, Episode]) -> list[dict]:
             skill = 1 - e.mean() / s.mean() if s.mean() > 0 else np.nan
             return dict(n=len(sub), mean=float(e.mean()), median=float(np.median(e)), skill=float(skill))
 
+        tp_acc, tp_f1 = _binary_metrics(rows, "gt_toppled", "pred_toppled")
+        ot_acc, ot_f1 = _binary_metrics(rows, "gt_on_table", "pred_on_table")
         res = {"split": split, "task": task, "episodes": len(parsed[(split, task)]),
                "parse_rate": float(np.mean(parsed[(split, task)])),
-               "missing_rate": float(np.mean([r["missing"] for r in rows]))}
+               "missing_rate": float(np.mean([r["missing"] for r in rows])),
+               "topple_acc": tp_acc, "topple_f1": tp_f1,
+               "on_table_acc": ot_acc, "on_table_f1": ot_f1}
         for name, sel in (
             ("all", lambda r: True),
             ("target", lambda r: r["target"]),

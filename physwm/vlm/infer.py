@@ -29,17 +29,19 @@ from pathlib import Path
 
 import torch
 from tqdm import tqdm
-from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
 from physwm.eval.metrics import NEXT_FRAME_TASK
 from physwm.schema import Episode, load_split
-from physwm.vlm.parse import parse_answer, parse_box3d, parse_chain3d, parse_ctx3d, parse_idp
+from physwm.vlm.parse import (parse_answer, parse_box3d, parse_chain3d, parse_ctx3d,
+                              parse_direct, parse_idp, parse_pcb_context, parse_rollout)
 from physwm.vlm.pe import frame_token_xyz, image_grid_rows, install_pe, load_pe
-from physwm.vlm.prompts import (IDP_TASK, IDP_TIME, build_messages, idp_frame, input_images,
-                                prompt_text, swap_partners)
+from physwm.vlm.prompts import (CTX_TASK, IDP_TASK, IDP_TIME, build_messages, idp_frame,
+                                input_images, prompt_text, swap_partners)
 
 
 def load_model(model_id: str, lora: str | None = None):
+    from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+
     model = Qwen3VLForConditionalGeneration.from_pretrained(
         model_id, dtype=torch.bfloat16, attn_implementation="sdpa", device_map="cuda"
     )
@@ -84,14 +86,23 @@ def load_pe_for(model, lora: str | None, enabled: bool):
 
 
 @torch.inference_mode()
-def generate(model, processor, batch_msgs: list[list[dict]], max_new_tokens: int) -> list[str]:
+def generate(model, processor, batch_msgs: list[list[dict]], max_new_tokens: int,
+             num_samples: int = 1, temperature: float = 0.7) -> list[list[str]]:
+    """Return ``len(batch_msgs)`` lists of ``num_samples`` decoded strings."""
     inputs = processor.apply_chat_template(
         batch_msgs, tokenize=True, add_generation_prompt=True, return_dict=True,
         return_tensors="pt", processor_kwargs={"padding": True},
     ).to(model.device)
-    out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+    gen_kwargs = dict(max_new_tokens=max_new_tokens)
+    if num_samples > 1:
+        gen_kwargs.update(do_sample=True, temperature=temperature, top_p=0.95,
+                          num_return_sequences=num_samples)
+    else:
+        gen_kwargs["do_sample"] = False
+    out = model.generate(**inputs, **gen_kwargs)
     trimmed = out[:, inputs["input_ids"].shape[1]:]
-    return processor.batch_decode(trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+    decoded = processor.batch_decode(trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+    return [decoded[i * num_samples:(i + 1) * num_samples] for i in range(len(batch_msgs))]
 
 
 def parse_indices(value, default=(0,)) -> list[int]:
@@ -101,12 +112,14 @@ def parse_indices(value, default=(0,)) -> list[int]:
 
 
 def token_budget(style: str, n_objects: int) -> int:
+    if style == "rollout":
+        return 256 + 220 * n_objects
     if style == "ctx3d":
         return 192 + 160 * n_objects
     if style == "chain3d":
         return 96 + 128 * n_objects
-    if style == "box3d":
-        return 64 + 64 * n_objects
+    if style in ("box3d", "direct"):
+        return 80 + 80 * n_objects
     if style == "qwen3d":
         return 48 + 128 * n_objects
     return 48 + 48 * n_objects
@@ -134,7 +147,8 @@ def main():
     ap.add_argument("--tasks", nargs="+", default=["A", "B"])
     ap.add_argument("--model", default="Qwen/Qwen3-VL-2B-Instruct")
     ap.add_argument("--lora", default=None)
-    ap.add_argument("--style", default="center", choices=["center", "qwen3d", "box3d", "chain3d", "ctx3d"])
+    ap.add_argument("--style", default="rollout",
+                    choices=["center", "qwen3d", "box3d", "chain3d", "ctx3d", "direct", "rollout"])
     ap.add_argument("--image-mode", default="normal", choices=["normal", "none", "blank", "swap"])
     ap.add_argument("--frames", default=None, help="comma list of frame indices, e.g. 0,1,2")
     ap.add_argument("--views", default=None, help="comma list of view indices, e.g. 0")
@@ -142,6 +156,13 @@ def main():
     ap.add_argument("--no-action", action="store_true", help="omit action text from prompt (infer from frames)")
     ap.add_argument("--oracle-context", action="store_true",
                     help="inject the simulator-provided action context into forward-prediction prompts")
+    ap.add_argument("--context-file", default=None,
+                    help="JSONL of predicted Task-C contexts from a modular PCB perception model")
+    ap.add_argument("--oracle-t0", action="store_true",
+                    help="anchor rollout delta reconstruction at GT t=0 centres (diagnostic)")
+    ap.add_argument("--num-samples", type=int, default=1,
+                    help="number of stochastic samples per prompt (K>1 enables IDM reranking)")
+    ap.add_argument("--temperature", type=float, default=0.7)
     ap.add_argument("--direction-input", choices=("text", "nominal", "recorded"), default="text",
                     help="add a camera-frame direction vector to the forward-prediction prompt")
     ap.add_argument("--batch-size", type=int, default=16)
@@ -150,9 +171,17 @@ def main():
     args = ap.parse_args()
 
     frames, views = parse_indices(args.frames), parse_indices(args.views)
-    pairs = [(fr, vw) for fr in frames for vw in views]
     include_action = not args.no_action
     direction_input = args.direction_input if include_action else "text"
+    ctx_lookup: dict[str, dict] = {}
+    if args.context_file:
+        with open(args.context_file) as cf:
+            for line in cf:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if isinstance(row.get("pcb_context"), dict):
+                    ctx_lookup[row["episode_id"]] = row["pcb_context"]
     model, processor = load_model(args.model, args.lora)
     merge = int(processor.image_processor.merge_size)
     pe = load_pe_for(model, args.lora, enabled=not args.no_pe)
@@ -161,6 +190,74 @@ def main():
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     t_start, n_done = time.time(), 0
+
+    def _parse_one(ep: Episode, task: str, ans: str, frames_rec):
+        cur_objects, cur_extents = None, None
+        if task == IDP_TASK:
+            idp_ans, parsed = parse_idp(ans, ep)
+            rec = prediction_record(ep, task, {}, None, parsed, ans, frames_rec,
+                                    image_mode=args.image_mode, style=args.style, lora=args.lora)
+            rec.pop("objects")
+            rec["idp"] = idp_ans
+            return rec
+        if task == CTX_TASK:
+            pcb = parse_pcb_context(ans)
+            rec = prediction_record(ep, task, {}, None, pcb is not None, ans, frames_rec,
+                                    image_mode=args.image_mode, style=args.style, lora=args.lora)
+            rec.pop("objects")
+            rec["pcb_context"] = pcb
+            return rec
+        if args.style == "rollout":
+            r = parse_rollout(ans, ep, oracle_t0=args.oracle_t0)
+            if task == "A":
+                objects, extents, parsed = r["current_objects"], r["current_extents"], r["parsed_cur"]
+            else:
+                objects, extents, parsed = r["objects"], r["extents"], r["parsed"]
+            rec = prediction_record(ep, task, objects, extents, parsed, ans, frames_rec,
+                                    image_mode=args.image_mode, style=args.style, lora=args.lora)
+            rec["current_objects"] = r["current_objects"]
+            rec["current_extents"] = r["current_extents"]
+            rec["delta_ego"] = r["delta_ego"]
+            rec["on_table"] = r["on_table"]
+            rec["toppled"] = r["toppled"]
+            rec["support"] = r["support"]
+            rec["steps"] = r["steps"]
+            return rec
+        if args.style == "direct":
+            r = parse_direct(ans, ep)
+            rec = prediction_record(ep, task, r["objects"], r["extents"], r["parsed"], ans, frames_rec,
+                                    image_mode=args.image_mode, style=args.style, lora=args.lora)
+            rec["on_table"] = r["on_table"]
+            rec["toppled"] = r["toppled"]
+            return rec
+        if args.style == "ctx3d":
+            cur_objects, cur_extents, objects, extents, ctx, sup, parsed_cur, parsed_fut = parse_ctx3d(ans, ep)
+            if task == "A":  # fix M0 Task A scoring bug: Task A emits {"current": [...]} only
+                objects, extents, parsed = cur_objects, cur_extents, parsed_cur
+            else:
+                parsed = parsed_fut
+            rec = prediction_record(ep, task, objects, extents, parsed, ans, frames_rec,
+                                    image_mode=args.image_mode, style=args.style, lora=args.lora)
+            rec["action_context"] = ctx
+            rec["support"] = sup
+            rec["current_objects"] = cur_objects
+            rec["current_extents"] = cur_extents
+            return rec
+        if args.style == "chain3d":
+            cur_objects, cur_extents, objects, extents, _pc, parsed = parse_chain3d(ans, ep)
+            rec = prediction_record(ep, task, objects, extents, parsed, ans, frames_rec,
+                                    image_mode=args.image_mode, style=args.style, lora=args.lora)
+            rec["current_objects"] = cur_objects
+            rec["current_extents"] = cur_extents
+            return rec
+        if args.style == "box3d":
+            objects, extents, parsed = parse_box3d(ans, ep)
+            return prediction_record(ep, task, objects, extents, parsed, ans, frames_rec,
+                                     image_mode=args.image_mode, style=args.style, lora=args.lora)
+        objects, parsed = parse_answer(ans, ep)
+        return prediction_record(ep, task, objects, None, parsed, ans, frames_rec,
+                                 image_mode=args.image_mode, style=args.style, lora=args.lora)
+
     with open(out_path, "w") as f:
         for split in args.splits:
             items = load_split(args.data, split)[: args.limit]
@@ -168,7 +265,7 @@ def main():
             work = []
             for d, ep in items:
                 for task in args.tasks:
-                    if task == IDP_TASK:  # legacy episodes lack the fixed 0.1 s pair
+                    if task == IDP_TASK:
                         try:
                             idp_frame(ep)
                             ep.state_at(IDP_TIME)
@@ -179,15 +276,15 @@ def main():
                 chunk = work[i:i + args.batch_size]
                 msgs, xyz = [], []
                 for d, ep, task in chunk:
-                    # Task I reads its own fixed frame pair; everything else the arm's frames.
                     frames_ep = (0, idp_frame(ep)) if task == IDP_TASK else frames
                     pairs_ep = [(fr, vw) for fr in frames_ep for vw in views]
                     partner = partners.get(ep.episode_id)
                     images = input_images(d, ep, frames_ep, views, args.image_mode, partner)
                     msgs.append(build_messages(
-                        prompt_text(ep, task, args.style, frames_ep, include_action=include_action,
+                        prompt_text(ep, task, args.style, tuple(frames_ep), include_action=include_action,
                                     oracle_context=args.oracle_context,
-                                    direction_input=direction_input),
+                                    direction_input=direction_input,
+                                    injected_context=ctx_lookup.get(ep.episode_id)),
                         images,
                     ))
                     if use_pe:
@@ -201,49 +298,13 @@ def main():
                 if pe is not None:
                     model._physwm_pe_xyz = torch.cat(xyz) if xyz else None
                 max_new = token_budget(args.style, max(len(ep.objects) for _, ep, _ in chunk))
-                answers = generate(model, processor, msgs, max_new)
-                for (d, ep, task), ans in zip(chunk, answers):
+                answers_per_item = generate(model, processor, msgs, max_new,
+                                            num_samples=args.num_samples, temperature=args.temperature)
+                for (d, ep, task), samples in zip(chunk, answers_per_item):
                     frames_rec = (0, idp_frame(ep)) if task == IDP_TASK else frames
-                    cur_objects, cur_extents = None, None
-                    if task == IDP_TASK:
-                        idp_ans, parsed = parse_idp(ans, ep)
-                        rec = prediction_record(
-                            ep, task, {}, None, parsed, ans, frames_rec,
-                            image_mode=args.image_mode, style=args.style, lora=args.lora,
-                        )
-                        rec.pop("objects")
-                        rec["idp"] = idp_ans
-                    elif args.style == "ctx3d":
-                        cur_objects, cur_extents, objects, extents, ctx, sup, _pc, parsed = \
-                            parse_ctx3d(ans, ep)
-                        rec = prediction_record(
-                            ep, task, objects, extents, parsed, ans, frames_rec,
-                            image_mode=args.image_mode, style=args.style, lora=args.lora,
-                        )
-                        rec["action_context"] = ctx
-                        rec["support"] = sup
-                    elif args.style == "chain3d":
-                        cur_objects, cur_extents, objects, extents, _pc, parsed = parse_chain3d(ans, ep)
-                        rec = prediction_record(
-                            ep, task, objects, extents, parsed, ans, frames_rec,
-                            image_mode=args.image_mode, style=args.style, lora=args.lora,
-                        )
-                    elif args.style == "box3d":
-                        objects, extents, parsed = parse_box3d(ans, ep)
-                        rec = prediction_record(
-                            ep, task, objects, extents, parsed, ans, frames_rec,
-                            image_mode=args.image_mode, style=args.style, lora=args.lora,
-                        )
-                    else:
-                        objects, parsed = parse_answer(ans, ep)
-                        extents = None
-                        rec = prediction_record(
-                            ep, task, objects, extents, parsed, ans, frames_rec,
-                            image_mode=args.image_mode, style=args.style, lora=args.lora,
-                        )
-                    if cur_objects is not None:
-                        rec["current_objects"] = cur_objects
-                        rec["current_extents"] = cur_extents
+                    rec = _parse_one(ep, task, samples[0], frames_rec)
+                    if args.num_samples > 1:
+                        rec["candidates"] = [_parse_one(ep, task, s, frames_rec) for s in samples]
                     if task in ("B", NEXT_FRAME_TASK) and (args.oracle_context or direction_input != "text"):
                         rec["direction_input"] = direction_input
                         rec["oracle_context"] = args.oracle_context

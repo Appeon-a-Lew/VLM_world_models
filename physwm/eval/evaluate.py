@@ -31,6 +31,7 @@ COLUMNS = [
     ("all_mean", "{:.3f}"), ("all_median", "{:.3f}"),
     ("target_mean", "{:.3f}"), ("target_median", "{:.3f}"), ("target_skill", "{:+.2f}"),
     ("moved_mean", "{:.3f}"), ("unmoved_mean", "{:.3f}"),
+    ("topple_acc", "{:.2f}"), ("topple_f1", "{:.2f}"), ("on_table_acc", "{:.2f}"),
 ]
 BOX_COLUMNS = [("ext_l2", "{:.3f}"), ("iou", "{:.3f}"), ("ext_l2_obs", "{:.3f}"),
                ("iou_obs", "{:.3f}"), ("target_missing", "{:.3f}")]
