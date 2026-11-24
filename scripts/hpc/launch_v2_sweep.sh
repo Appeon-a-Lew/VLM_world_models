@@ -24,17 +24,19 @@ J_ROL=$(submit "v2-act-rol-s${SEED}"  --export=ALL,ARM=rollout,TRACK=action,SEED
 J_CF=$(submit  "v2-act-cf-s${SEED}"   --export=ALL,ARM=causal,TRACK=action,SEED="$SEED",DEBUG=0  scripts/hpc/run_arm_deucalion.slurm)
 J_PCB=$(submit "v2-act-pcb-s${SEED}"  --export=ALL,ARM=pcb,TRACK=action,SEED="$SEED",DEBUG=0     scripts/hpc/run_arm_deucalion.slurm)
 
-# Arms that warm-start from rollout (chained automatically via afterok)
-J_IDM=$(submit  "v2-act-idm-s${SEED}"  --dependency="afterok:${J_ROL}" --export=ALL,ARM=idm,TRACK=action,SEED="$SEED",DEBUG=0  scripts/hpc/run_arm_deucalion.slurm)
-J_GRPO=$(submit "v2-act-grpo-s${SEED}" --dependency="afterok:${J_ROL}" --export=ALL,ARM=grpo,TRACK=action,SEED="$SEED",DEBUG=0 scripts/hpc/run_arm_deucalion.slurm)
+# Arms that warm-start from rollout / causal (chained automatically via afterok)
+J_IDM=$(submit  "v2-act-idm-s${SEED}"     --dependency="afterok:${J_ROL}" --export=ALL,ARM=idm,TRACK=action,SEED="$SEED",DEBUG=0     scripts/hpc/run_arm_deucalion.slurm)
+J_GRPO=$(submit "v2-act-grpo-s${SEED}"    --dependency="afterok:${J_ROL}" --export=ALL,ARM=grpo,TRACK=action,SEED="$SEED",DEBUG=0    scripts/hpc/run_arm_deucalion.slurm)
+J_CFGRPO=$(submit "v2-act-cfgrpo-s${SEED}" --dependency="afterok:${J_CF}" --export=ALL,ARM=cf_grpo,TRACK=action,SEED="$SEED",DEBUG=0 scripts/hpc/run_arm_deucalion.slurm)
 
 # --- Track 2: Multi-frame early motion (I_0, I_0.1, I_0.2, --no-action) ---
-J_MF_DIR=$(submit "v2-mf-dir-s${SEED}" --export=ALL,ARM=direct,TRACK=multiframe,SEED="$SEED",DEBUG=0  scripts/hpc/run_arm_deucalion.slurm)
-J_MF_ROL=$(submit "v2-mf-rol-s${SEED}" --export=ALL,ARM=rollout,TRACK=multiframe,SEED="$SEED",DEBUG=0 scripts/hpc/run_arm_deucalion.slurm)
-J_MF_CF=$(submit  "v2-mf-cf-s${SEED}"  --export=ALL,ARM=causal,TRACK=multiframe,SEED="$SEED",DEBUG=0  scripts/hpc/run_arm_deucalion.slurm)
-J_MF_GRPO=$(submit "v2-mf-grpo-s${SEED}" --dependency="afterok:${J_MF_ROL}" --export=ALL,ARM=grpo,TRACK=multiframe,SEED="$SEED",DEBUG=0 scripts/hpc/run_arm_deucalion.slurm)
+J_MF_DIR=$(submit "v2-mf-dir-s${SEED}"    --export=ALL,ARM=direct,TRACK=multiframe,SEED="$SEED",DEBUG=0  scripts/hpc/run_arm_deucalion.slurm)
+J_MF_ROL=$(submit "v2-mf-rol-s${SEED}"    --export=ALL,ARM=rollout,TRACK=multiframe,SEED="$SEED",DEBUG=0 scripts/hpc/run_arm_deucalion.slurm)
+J_MF_CF=$(submit  "v2-mf-cf-s${SEED}"     --export=ALL,ARM=causal,TRACK=multiframe,SEED="$SEED",DEBUG=0  scripts/hpc/run_arm_deucalion.slurm)
+J_MF_GRPO=$(submit "v2-mf-grpo-s${SEED}"  --dependency="afterok:${J_MF_ROL}" --export=ALL,ARM=grpo,TRACK=multiframe,SEED="$SEED",DEBUG=0    scripts/hpc/run_arm_deucalion.slurm)
+J_MF_CFGRPO=$(submit "v2-mf-cfgrpo-s${SEED}" --dependency="afterok:${J_MF_CF}" --export=ALL,ARM=cf_grpo,TRACK=multiframe,SEED="$SEED",DEBUG=0 scripts/hpc/run_arm_deucalion.slurm)
 
 echo "Submitted PhysWM v2 sweep (SEED=$SEED, PARTITION=$PART):"
-echo "  Action:     direct=$J_DIR rollout=$J_ROL causal=$J_CF pcb=$J_PCB idm=$J_IDM grpo=$J_GRPO"
-echo "  Multiframe: direct=$J_MF_DIR rollout=$J_MF_ROL causal=$J_MF_CF grpo=$J_MF_GRPO"
+echo "  Action:     direct=$J_DIR rollout=$J_ROL causal=$J_CF pcb=$J_PCB idm=$J_IDM grpo=$J_GRPO cf_grpo=$J_CFGRPO"
+echo "  Multiframe: direct=$J_MF_DIR rollout=$J_MF_ROL causal=$J_MF_CF grpo=$J_MF_GRPO cf_grpo=$J_MF_CFGRPO"
 squeue -u "$USER"

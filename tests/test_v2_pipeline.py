@@ -126,6 +126,15 @@ def test_grpo_physics_reward_ordering():
     r_garbage, _ = compute_physics_reward("not json", ep, style="rollout")
     assert r_gt > r_bad > r_garbage
 
+    # Counterfactual GRPO anchor: invariance penalty when variant prediction drifts from original
+    gt_pos_w = np.asarray(ep.state_at(1.0)[0].pos, dtype=float)
+    anchor_inv = {"orig_pred_world": gt_pos_w, "gt_delta_world": np.zeros(3)}
+    r_cf_good, info_cf_good = compute_physics_reward(gt_txt, ep, style="rollout", cf_anchor=anchor_inv)
+    r_cf_bad, info_cf_bad = compute_physics_reward(json.dumps(bad), ep, style="rollout", cf_anchor=anchor_inv)
+    assert info_cf_good["cf_err"] < 0.01
+    assert info_cf_bad["cf_err"] > 0.3
+    assert r_cf_good > r_cf_bad
+
 
 def test_toppling_metrics_and_real_video():
     ep = _mock_episode(toppled_t1=True, on_table_t1=False)

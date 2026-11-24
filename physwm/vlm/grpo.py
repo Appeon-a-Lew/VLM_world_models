@@ -32,7 +32,12 @@ from physwm.vlm.parse import parse_direct, parse_rollout
 from physwm.vlm.prompts import build_messages, input_images, prompt_text
 
 
-def compute_physics_reward(raw_text: str, ep: Episode, style: str = "rollout") -> tuple[float, dict]:
+def compute_physics_reward(
+    raw_text: str,
+    ep: Episode,
+    style: str = "rollout",
+    cf_anchor: dict | None = None,
+) -> tuple[float, dict]:
     """Deterministic verifiable physics reward for one completion.
 
     Components:
@@ -40,6 +45,9 @@ def compute_physics_reward(raw_text: str, ep: Episode, style: str = "rollout") -
       - 3D position reward: -(target_err + 0.5 * all_err), each clipped at 1.5 m
       - Intermediate step reward (rollout style): -0.3 * mean intermediate delta L2 error
       - Discrete physics outcomes: +0.25 * toppled_acc + 0.25 * on_table_acc
+      - Optional Counterfactual GRPO (``cf_anchor``):
+          - Action variants (reverse/half/double): -0.75 * paired world effect error
+          - Visual variants (recolor/elevation):   -0.75 * invariance drift
     """
     gt_t1 = gt_centers_cam(ep, 1.0)
     st1 = ep.state_at(1.0)
@@ -51,7 +59,7 @@ def compute_physics_reward(raw_text: str, ep: Episode, style: str = "rollout") -
         raise ValueError(f"GRPO supports style 'rollout' or 'direct', got {style!r}")
 
     if not parsed.get("parsed"):
-        return -2.0, {"parsed": 0.0, "target_err": 1.5, "topple_acc": 0.0, "table_acc": 0.0}
+        return -2.0, {"parsed": 0.0, "target_err": 1.5, "topple_acc": 0.0, "table_acc": 0.0, "cf_err": 1.5}
 
     errs = []
     target_err = 1.5
@@ -103,13 +111,30 @@ def compute_physics_reward(raw_text: str, ep: Episode, style: str = "rollout") -
         if step_errs:
             step_pen = 0.3 * float(np.mean(step_errs))
 
-    reward = -(target_err + 0.5 * all_err) - step_pen + 0.25 * topple_acc + 0.25 * table_acc
+    # Optional Counterfactual GRPO causal effect / invariance term
+    cf_err = 0.0
+    cf_pen = 0.0
+    if cf_anchor is not None:
+        tk = str(ep.action.target)
+        p_var_cam = objs.get(tk)
+        p_orig_world = cf_anchor.get("orig_pred_world")
+        gt_delta_world = cf_anchor["gt_delta_world"]
+        if p_var_cam is not None and p_orig_world is not None:
+            p_var_world = G.cam_to_world(np.asarray(p_var_cam, float), ep.camera.cam2world)
+            pred_delta_world = p_var_world - np.asarray(p_orig_world, float)
+            cf_err = min(1.5, float(np.linalg.norm(pred_delta_world - gt_delta_world)))
+        else:
+            cf_err = 1.5
+        cf_pen = 0.75 * cf_err
+
+    reward = -(target_err + 0.5 * all_err) - step_pen - cf_pen + 0.25 * topple_acc + 0.25 * table_acc
     return float(reward), {
         "parsed": 1.0,
         "target_err": target_err,
         "all_err": all_err,
         "topple_acc": topple_acc,
         "table_acc": table_acc,
+        "cf_err": cf_err,
     }
 
 
@@ -140,6 +165,9 @@ def main():
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--max-steps", type=int, default=500)
     ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--log-every", type=int, default=2)
+    ap.add_argument("--cf-mode", action="store_true",
+                    help="Counterfactual GRPO (CF-GRPO): optimize paired causal effect & invariance rewards on matched families")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--out", required=True)
@@ -157,6 +185,24 @@ def main():
     frames = tuple(int(v) for v in args.frames.split(",") if v.strip())
     include_action = not args.no_action
     items = load_split(args.data, args.train_split)[: args.limit]
+
+    cf_pairs = []
+    if args.cf_mode:
+        by_fam: dict[str, dict[str, tuple[Path, Episode]]] = {}
+        for d, ep in items:
+            cfp = d / "counterfactual.json"
+            if cfp.exists():
+                m = json.loads(cfp.read_text())
+                by_fam.setdefault(m["family_id"], {})[m["variant"]] = (d, ep)
+        for fam in by_fam.values():
+            if "original" in fam:
+                bd, bep = fam["original"]
+                for var, (vd, vep) in fam.items():
+                    if var != "original":
+                        cf_pairs.append((bd, bep, vd, vep, var))
+        if not cf_pairs:
+            raise ValueError("--cf-mode requires matched counterfactual families with counterfactual.json")
+        print(f"CF-GRPO enabled: {len(cf_pairs)} matched (original, variant) pairs")
 
     processor = AutoProcessor.from_pretrained(cfg["model"])
     processor.tokenizer.padding_side = "left"
@@ -195,7 +241,38 @@ def main():
     stats_buf = []
 
     while step < args.max_steps:
-        d, ep = items[int(rng.integers(len(items)))]
+        cf_anchor = None
+        if args.cf_mode:
+            bd, base_ep, d, ep, variant = cf_pairs[int(rng.integers(len(cf_pairs)))]
+            # Greedy anchor on original episode to measure causal delta & invariance drift
+            base_imgs = input_images(bd, base_ep, frames=frames, views=(0,))
+            base_prompt = prompt_text(base_ep, "B", style=args.style, frames=frames, include_action=include_action)
+            base_in = processor.apply_chat_template(
+                [build_messages(base_prompt, base_imgs)], tokenize=True,
+                add_generation_prompt=True, return_dict=True, return_tensors="pt",
+            ).to("cuda")
+            model.eval()
+            model.config.use_cache = True
+            with torch.no_grad():
+                base_out = model.generate(
+                    **base_in, max_new_tokens=token_budget(args.style, len(base_ep.objects)),
+                    do_sample=False, use_cache=True,
+                )
+            base_txt = processor.batch_decode(
+                base_out[:, base_in["input_ids"].shape[1]:], skip_special_tokens=True,
+                clean_up_tokenization_spaces=False,
+            )[0]
+            base_parsed = parse_rollout(base_txt, base_ep) if args.style == "rollout" else parse_direct(base_txt, base_ep)
+            tk = str(base_ep.action.target)
+            orig_cam = base_parsed["objects"].get(tk) if base_parsed.get("parsed") else None
+            orig_world = (G.cam_to_world(np.asarray(orig_cam, float), base_ep.camera.cam2world)
+                          if orig_cam is not None else None)
+            gt_delta_world = (np.asarray(ep.state_at(1.0)[ep.action.target].pos, float)
+                              - np.asarray(base_ep.state_at(1.0)[base_ep.action.target].pos, float))
+            cf_anchor = {"orig_pred_world": orig_world, "gt_delta_world": gt_delta_world, "variant": variant}
+        else:
+            d, ep = items[int(rng.integers(len(items)))]
+
         images = input_images(d, ep, frames=frames, views=(0,))
         p_text = prompt_text(ep, "B", style=args.style, frames=frames, include_action=include_action)
         msgs = [build_messages(p_text, images)]
@@ -205,19 +282,22 @@ def main():
         prompt_len = int(prompt_inputs["input_ids"].shape[1])
         max_new = token_budget(args.style, len(ep.objects))
 
-        # 1. Sample G rollouts (use no_grad, not inference_mode, so gen_ids can enter autograd)
+        # 1. Sample G rollouts with KV-cache enabled (~10x faster than use_cache=False)
         model.eval()
+        model.config.use_cache = True
         with torch.no_grad():
             gen_ids = model.generate(
                 **prompt_inputs, max_new_tokens=max_new, do_sample=True,
                 temperature=args.temperature, top_p=0.95, num_return_sequences=args.group_size,
+                use_cache=True,
             ).clone()
+        model.config.use_cache = False
         comp_texts = processor.batch_decode(
             gen_ids[:, prompt_len:], skip_special_tokens=True, clean_up_tokenization_spaces=False
         )
 
         # 2. Compute verifiable physics rewards & group-normalized advantages
-        rewards, infos = zip(*(compute_physics_reward(t, ep, style=args.style) for t in comp_texts))
+        rewards, infos = zip(*(compute_physics_reward(t, ep, style=args.style, cf_anchor=cf_anchor) for t in comp_texts))
         r_arr = np.asarray(rewards, dtype=np.float32)
         if float(r_arr.std()) < 1e-6:
             continue  # zero variance group provides no gradient signal
@@ -273,7 +353,7 @@ def main():
         torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt.step(); opt.zero_grad(set_to_none=True)
         step += 1
-        if step % 10 == 0 or step == args.max_steps:
+        if step % args.log_every == 0 or step == args.max_steps:
             rec = {
                 "step": step,
                 "elapsed_s": round(time.time() - t0),

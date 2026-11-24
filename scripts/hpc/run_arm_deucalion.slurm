@@ -137,6 +137,16 @@ case "$ARM" in
     STYLE=rollout
     ;;
 
+  cf_grpo)
+    # Novel Counterfactual GRPO: paired causal effect + visual/camera invariance rewards
+    INIT_LORA="${INIT_LORA:-$RUNS_ROOT/${TRACK}_causal_s${SEED}/adapter}"
+    python -m physwm.vlm.grpo --config configs/sft_qwen3vl2b.yaml --data "$DATA/cf" \
+      --train-split train --init-lora "$INIT_LORA" --kl-ref "${KL_REF:-base}" \
+      --cf-mode --style rollout --max-steps "$GRPO_STEPS" --seed "$SEED" \
+      "${FRAME_ARGS[@]}" --out "$OUT"
+    STYLE=rollout
+    ;;
+
   *)
     echo "Unknown ARM=$ARM" >&2; exit 2
     ;;
