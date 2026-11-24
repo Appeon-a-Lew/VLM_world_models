@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# One-time environment setup on Deucalion (run from an interactive node or login node).
-# Usage: PROJECT_BASE=<your_id> bash scripts/hpc/bootstrap_deucalion.sh
+# One-time environment setup on Deucalion login node (internet access for pip + HF download).
+# Usage: bash scripts/hpc/bootstrap_deucalion.sh
 set -euo pipefail
 
 source "$(dirname "$0")/deucalion_env.sh"
-mkdir -p "$WM/cache" "$WM/hf" "$WM/data_v2" "$WM/runs_v2" "$WM/logs"
+mkdir -p "$WM/cache" "$WM/hf" "$WM/data_v2" "$WM/runs_v2" "$WM/logs" "$WM/tmp"
 
 if [ ! -d "$WM/venv" ]; then
   python3 -m venv "$WM/venv"
@@ -13,17 +13,16 @@ fi
 source "$WM/venv/bin/activate"
 
 pip install --upgrade pip wheel
+# Install PyTorch with CUDA 12.4 wheels explicitly, then physwm + dev deps
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 pip install -e "$REPO_DIR[dev]"
 
-echo "=== Verifying Qwen3-VL-2B-Instruct download ==="
+echo "=== Pre-caching Qwen/Qwen3-VL-2B-Instruct into $HF_HOME ==="
 python -c "
-from transformers import AutoProcessor
+from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 AutoProcessor.from_pretrained('Qwen/Qwen3-VL-2B-Instruct')
-print('Processor cached successfully in', '$HF_HOME')
+Qwen3VLForConditionalGeneration.from_pretrained('Qwen/Qwen3-VL-2B-Instruct', dtype='auto')
+print('Model cached successfully in', '$HF_HOME')
 "
-
-echo "=== Running unit test suite ==="
-cd "$REPO_DIR"
-pytest -q tests
 
 echo "=== Bootstrap complete: WM=$WM ==="

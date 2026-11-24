@@ -1,34 +1,39 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=physwm-gen-v2
+#SBATCH --account=eehpc-dev-2026d11-444g
+#SBATCH --partition=dev-a100-40
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=64
+#SBATCH --cpus-per-task=32
+#SBATCH --gpus=1
 #SBATCH --time=02:00:00
 #SBATCH --output=logs/gen_v2_%j.out
 #
-# Generate the complete PhysWM v2 MuJoCo benchmark on Deucalion CPU nodes.
-# Submit with:
-#   source scripts/hpc/deucalion_env.sh
-#   sbatch -A "$SLURM_ACCOUNT_CPU" -p "$CPU_PARTITION" scripts/hpc/gen_v2_data.slurm
-# For a quick 2-minute debug dataset:
-#   DEBUG=1 sbatch -A "$SLURM_ACCOUNT_CPU" -p dev-x86 --time=00:20:00 scripts/hpc/gen_v2_data.slurm
+# Generate the PhysWM v2 MuJoCo benchmark using hardware-accelerated EGL on a Deucalion GPU node.
+#
+# Quick 2-minute debug dataset:
+#   DEBUG=1 sbatch --time=00:25:00 scripts/hpc/gen_v2_data.slurm
+# Full production dataset:
+#   sbatch -p normal-a100-40 --time=03:00:00 scripts/hpc/gen_v2_data.slurm
 set -euo pipefail
 
 source "${REPO_DIR:-$HOME/adl4cv-worlmodels}/scripts/hpc/deucalion_env.sh"
 cd "$REPO_DIR"
 mkdir -p "$WM/data_v2" logs
 
-DATA="$WM/data_v2"
-WORKERS="${SLURM_CPUS_PER_TASK:-32}"
+DATA="${DATA:-$WM/data_v2}"
+WORKERS="${WORKERS:-16}"
 DEBUG="${DEBUG:-0}"
 
 if [ "$DEBUG" = "1" ]; then
-  N_TRAIN=300; N_CF_TRAIN=50; N_VAL=60; N_CF_VAL=20; N_SHORTCUT=200
+  DATA="${DATA}_debug"
+  N_TRAIN=300; N_CF_TRAIN=50; N_VAL=60; N_CF_VAL=20; N_SHORTCUT=150
 else
   N_TRAIN=10000; N_CF_TRAIN=1667; N_VAL=500; N_CF_VAL=100; N_SHORTCUT=6000
 fi
 
 echo "=== Generating PhysWM v2 dataset (DEBUG=$DEBUG, workers=$WORKERS) -> $DATA ==="
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
 # 1. Core multi-interaction training & ID validation (push + stack + drop)
 python -m physwm.sim.generate --config configs/sim_v2_train.yaml --split train    --seed-start 0       --n "$N_TRAIN" --out "$DATA" --workers "$WORKERS"
@@ -53,4 +58,4 @@ python -m physwm.eval.baselines --data "$DATA" \
   --splits val_id val_ood_forces val_ood_objects val_ood_config val_ood_tilt shortcut_reversed \
   --out "$DATA/baselines"
 
-echo "=== Dataset generation complete ==="
+echo "=== Dataset generation complete: $DATA ==="

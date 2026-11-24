@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=physwm-arm
+#SBATCH --account=eehpc-dev-2026d11-444g
+#SBATCH --partition=dev-a100-40
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=16
 #SBATCH --gpus=1
-#SBATCH --time=06:00:00
+#SBATCH --time=04:00:00
 #SBATCH --output=logs/arm_%x_%j.out
 #
 # Single-GPU A100 training + OOD & counterfactual evaluation for any PhysWM v2 arm.
 #
-# Quick single-GPU debug smoke (dev-a100-40, ~5 min):
-#   source scripts/hpc/deucalion_env.sh
-#   DEBUG=1 ARM=rollout TRACK=action sbatch -A "$SLURM_ACCOUNT_GPU" -p dev-a100-40 --time=00:30:00 scripts/hpc/run_arm_deucalion.slurm
+# Quick single-GPU debug smoke (dev-a100-40, ~10 min):
+#   DEBUG=1 ARM=rollout TRACK=action sbatch --time=00:40:00 scripts/hpc/run_arm_deucalion.slurm
 #
-# Full production run (normal-a100-40):
-#   ARM=causal TRACK=action SEED=0 sbatch -A "$SLURM_ACCOUNT_GPU" -p normal-a100-40 scripts/hpc/run_arm_deucalion.slurm
+# Full production run (normal-a100-40 or normal-a100-80):
+#   ARM=causal TRACK=action SEED=0 sbatch -p normal-a100-40 --time=08:00:00 scripts/hpc/run_arm_deucalion.slurm
 #
 # Arms: direct | rollout | causal | idm | pcb | grpo
 # Tracks: action (t=0 + action text) | multiframe (t=0,0.1,0.2 visual only, --no-action)
@@ -28,8 +29,15 @@ ARM="${ARM:-rollout}"
 TRACK="${TRACK:-action}"
 SEED="${SEED:-0}"
 DEBUG="${DEBUG:-0}"
-DATA="${DATA:-$WM/data_v2}"
-OUT="${OUT:-$WM/runs_v2/${TRACK}_${ARM}_s${SEED}}"
+if [ "$DEBUG" = "1" ]; then
+  DATA="${DATA:-$WM/data_v2_debug}"
+  RUNS_ROOT="$WM/runs_v2_debug"
+  OUT="${OUT:-$RUNS_ROOT/${TRACK}_${ARM}_s${SEED}}"
+else
+  DATA="${DATA:-$WM/data_v2}"
+  RUNS_ROOT="$WM/runs_v2"
+  OUT="${OUT:-$RUNS_ROOT/${TRACK}_${ARM}_s${SEED}}"
+fi
 
 if [ "$TRACK" = "multiframe" ]; then
   FRAME_ARGS=(--frames 0,1,2 --no-action)
@@ -91,13 +99,13 @@ case "$ARM" in
       "${FRAME_ARGS[@]}" "${EVAL_LIMIT[@]}" --out "$OUT/pred_ctx.jsonl"
     python -m physwm.vlm.infer --data "$DATA/cf" --splits val \
       --tasks C --lora "$PCB_CTX_OUT/adapter" --style rollout --no-pe \
-      "${FRAME_ARGS[@]}" "${EVAL_LIMIT[@]}" --out "$OUT/pred_ctx_cf.jsonl"
+      "${FRAME_ARGS[@]}" --out "$OUT/pred_ctx_cf.jsonl"
     STYLE=rollout
     ;;
 
   idm)
     # Train standalone continuous IDM verifier and rerank K=8 samples from rollout arm
-    ROLLOUT_LORA="${ROLLOUT_LORA:-$WM/runs_v2/${TRACK}_rollout_s${SEED}/adapter}"
+    ROLLOUT_LORA="${ROLLOUT_LORA:-$RUNS_ROOT/${TRACK}_rollout_s${SEED}/adapter}"
     python -m physwm.vlm.idm train --config configs/sft_qwen3vl2b.yaml --data "$DATA" \
       --train-split train --seed "$SEED" "${SFT_LIMIT[@]}" --out "$OUT/verifier"
     python -m physwm.vlm.infer --data "$DATA" --splits "${EVAL_SPLITS[@]}" \
@@ -108,7 +116,7 @@ case "$ARM" in
       --candidates "$OUT/cand_ood.jsonl" --lora "$OUT/verifier/adapter" --out "$OUT/pred_ood.jsonl"
     python -m physwm.vlm.infer --data "$DATA/cf" --splits val \
       --tasks B --lora "$ROLLOUT_LORA" --style rollout --no-pe \
-      --num-samples 8 --temperature 0.7 "${FRAME_ARGS[@]}" "${EVAL_LIMIT[@]}" \
+      --num-samples 8 --temperature 0.7 "${FRAME_ARGS[@]}" \
       --out "$OUT/cand_cf.jsonl"
     python -m physwm.vlm.idm rerank --data "$DATA/cf" --splits val \
       --candidates "$OUT/cand_cf.jsonl" --lora "$OUT/verifier/adapter" --out "$OUT/pred_cf.jsonl"
@@ -116,11 +124,11 @@ case "$ARM" in
     ;;
 
   grpo)
-    INIT_LORA="${INIT_LORA:-$WM/runs_v2/${TRACK}_rollout_s${SEED}/adapter}"
+    INIT_LORA="${INIT_LORA:-$RUNS_ROOT/${TRACK}_rollout_s${SEED}/adapter}"
     python -m physwm.vlm.grpo --config configs/sft_qwen3vl2b.yaml --data "$DATA" \
       --train-split train --init-lora "$INIT_LORA" --kl-ref "${KL_REF:-base}" \
       --style rollout --max-steps "$GRPO_STEPS" --seed "$SEED" \
-      "${FRAME_ARGS[@]}" "${EVAL_LIMIT[@]}" --out "$OUT"
+      "${FRAME_ARGS[@]}" --out "$OUT"
     STYLE=rollout
     ;;
 
@@ -141,14 +149,14 @@ if [ "$ARM" != "idm" ]; then
     "${FRAME_ARGS[@]}" "${EXTRA_EVAL[@]}" "${EVAL_LIMIT[@]}" --out "$OUT/pred_ood.jsonl"
   python -m physwm.vlm.infer --data "$DATA/cf" --splits val \
     --tasks B --lora "$OUT/adapter" --style "$STYLE" --no-pe \
-    "${FRAME_ARGS[@]}" "${EXTRA_CF[@]}" "${EVAL_LIMIT[@]}" --out "$OUT/pred_cf.jsonl"
+    "${FRAME_ARGS[@]}" "${EXTRA_CF[@]}" --out "$OUT/pred_cf.jsonl"
 fi
 
 if [ "$DEBUG" != "1" ]; then
   python -m physwm.eval.report --data "$DATA" --splits "${EVAL_SPLITS[@]}" \
     --pred "${ARM}=$OUT/pred_ood.jsonl" --out "$OUT/report"
-  python -m physwm.eval.counterfactual --data "$DATA/cf" --splits val \
-    --pred "${ARM}=$OUT/pred_cf.jsonl" --static --out "$OUT/cf_report"
 fi
+python -m physwm.eval.counterfactual --data "$DATA/cf" --splits val \
+  --pred "${ARM}=$OUT/pred_cf.jsonl" --static --out "$OUT/cf_report"
 
 echo "=== Completed ARM=$ARM TRACK=$TRACK SEED=$SEED ==="

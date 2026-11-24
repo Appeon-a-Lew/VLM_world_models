@@ -1,26 +1,27 @@
 #!/usr/bin/env bash
-# Deucalion (EuroHPC) environment configuration — edit PROJECT_BASE once.
+# Deucalion (EuroHPC) environment configuration for project EHPC-DEV-2026D11-444.
 # Usage: source scripts/hpc/deucalion_env.sh
 
-export PROJECT_BASE="${PROJECT_BASE:-F202500000HPCVLAB}"   # <-- replace with your Deucalion project ID (without -g/-x suffix)
-export SLURM_ACCOUNT_GPU="${SLURM_ACCOUNT_GPU:-${PROJECT_BASE}g}"
-export SLURM_ACCOUNT_CPU="${SLURM_ACCOUNT_CPU:-${PROJECT_BASE}x}"
-export GPU_PARTITION="${GPU_PARTITION:-dev-a100-40}"      # use normal-a100-40 or normal-a100-80 for full runs
-export CPU_PARTITION="${CPU_PARTITION:-normal-x86}"
+export PROJECT_DIR="${PROJECT_DIR:-/projects/EEHPC-DEV-2026D11-444}"
+export SLURM_ACCOUNT="${SLURM_ACCOUNT:-eehpc-dev-2026d11-444g}"
+export SLURM_ACCOUNT_GPU="${SLURM_ACCOUNT_GPU:-$SLURM_ACCOUNT}"
+export GPU_PARTITION="${GPU_PARTITION:-dev-a100-40}"      # dev-a100-40 / dev-a100-80 / normal-a100-40 / normal-a100-80
 
 export REPO_DIR="${REPO_DIR:-$HOME/adl4cv-worlmodels}"
-export WM="${WM:-/projects/${PROJECT_BASE}/$USER/physwm}"
+export WM="${WM:-$PROJECT_DIR/$USER/physwm}"
 export HF_HOME="${HF_HOME:-$WM/hf}"
 export PIP_CACHE_DIR="${PIP_CACHE_DIR:-$WM/cache/pip}"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$WM/cache/xdg}"
+export TMPDIR="${TMPDIR:-$WM/tmp}"
 export MUJOCO_GL=egl
 export TOKENIZERS_PARALLELISM=false
 export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
-# Optional: load system modules if available on Deucalion
+mkdir -p "$TMPDIR" 2>/dev/null || true
+
 if command -v module >/dev/null 2>&1; then
-  module load Python/3.11.5-GCCcore-13.2.0 2>/dev/null || module load Python 2>/dev/null || true
-  module load CUDA/12.4.0 2>/dev/null || module load CUDA 2>/dev/null || true
+  module load Python/3.11.5-GCCcore-13.2.0 2>/dev/null || true
+  module load CUDA/12.4.0 2>/dev/null || true
 fi
 
 if [ -f "$WM/venv/bin/activate" ]; then
