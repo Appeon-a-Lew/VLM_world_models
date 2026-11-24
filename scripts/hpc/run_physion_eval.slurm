@@ -50,10 +50,11 @@ run_eval() {
 
 run_eval "zeroshot_base" ""
 
-for run in action_direct_s0 action_rollout_s0 action_causal_s0 action_pcb_s0 \
-           action_grpo_s0 action_cf_grpo_s0 \
+for run in action_direct_s0 action_rollout_s0 action_causal_s0 action_causal_mixed_s0 \
+           action_pcb_s0 action_grpo_s0 action_cf_grpo_s0 action_cf_grpo_mixed_s0 \
            multiframe_direct_s0 multiframe_rollout_s0 multiframe_causal_s0 \
-           multiframe_grpo_s0 multiframe_cf_grpo_s0; do
+           multiframe_causal_mixed_s0 multiframe_grpo_s0 multiframe_cf_grpo_s0 \
+           multiframe_cf_grpo_mixed_s0; do
   adapter="$WM/runs_v2/${run}/adapter"
   if [ -d "$adapter" ]; then
     run_eval "$run" "$adapter"

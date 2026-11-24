@@ -79,11 +79,32 @@ def parse_ssv2_answer(text: str) -> tuple[str | None, bool | None]:
     return direction, falls
 
 
+def parse_mcq(text: str) -> str | None:
+    s = text.strip()
+    m = re.search(r'"answer"\s*:\s*"?([A-Da-d])"?', s)
+    if m:
+        return m.group(1).upper()
+    m2 = re.search(r"\b([A-D])\b", s)
+    if m2:
+        return m2.group(1).upper()
+    return None
+
+
 def physion_prompt(question: str) -> str:
     return (
         "These frames show the beginning of a physical scene. Predict what happens next.\n"
         f"Question: {question}\n"
         'Answer only with JSON: {"answer": "yes"|"no"}.'
+    )
+
+
+def physbench_prompt(question: str) -> str:
+    q = question.replace("<video>", "").strip()
+    return (
+        "These frames are sampled uniformly from a real-world video. "
+        "Answer the physics multiple-choice question.\n"
+        f"{q}\n"
+        'Answer only with JSON: {"answer": "A"|"B"|"C"|"D"}.'
     )
 
 
@@ -133,9 +154,32 @@ def score_ssv2(records: list[dict]) -> dict:
     }
 
 
+def score_physbench(records: list[dict]) -> dict:
+    by_scen: dict[str, list[dict]] = defaultdict(list)
+    by_src: dict[str, list[dict]] = defaultdict(list)
+    for r in records:
+        by_scen[r.get("scenario", "all")].append(r)
+        by_src[r.get("source", "unknown")].append(r)
+
+    def _agg(rows):
+        parsed = [r for r in rows if r["pred"] is not None]
+        acc = float(np.mean([r["pred"] == r["answer"] for r in parsed])) if parsed else float("nan")
+        return {
+            "n": len(rows),
+            "parse_rate": len(parsed) / len(rows) if rows else 0.0,
+            "acc": acc,
+        }
+
+    return {
+        "overall": _agg(records),
+        "by_scenario": {k: _agg(v) for k, v in sorted(by_scen.items())},
+        "by_source": {k: _agg(v) for k, v in sorted(by_src.items())},
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description="Zero-shot real-video transfer evaluation")
-    ap.add_argument("--benchmark", required=True, choices=["physion", "ssv2"])
+    ap.add_argument("--benchmark", required=True, choices=["physion", "ssv2", "physbench"])
     ap.add_argument("--manifest", required=True, help="JSONL clip manifest")
     ap.add_argument("--model", default="Qwen/Qwen3-VL-2B-Instruct")
     ap.add_argument("--lora", default=None)
@@ -157,7 +201,12 @@ def main():
         msgs = []
         for item in chunk:
             imgs = [Image.open(p).convert("RGB") for p in item["frames"]]
-            text = physion_prompt(item["question"]) if args.benchmark == "physion" else ssv2_prompt(item["action"])
+            if args.benchmark == "physion":
+                text = physion_prompt(item["question"])
+            elif args.benchmark == "physbench":
+                text = physbench_prompt(item["question"])
+            else:
+                text = ssv2_prompt(item["action"])
             msgs.append(build_messages(text, imgs))
         outs = generate(model, processor, msgs, max_new_tokens=64)
         for item, samples in zip(chunk, outs):
@@ -167,6 +216,14 @@ def main():
                     "id": item["id"], "scenario": item.get("scenario", "all"),
                     "label": bool(item["label"]), "pred": parse_yes_no(raw), "raw": raw,
                 })
+            elif args.benchmark == "physbench":
+                results.append({
+                    "id": item["id"], "scenario": item.get("scenario", "all"),
+                    "sub_type": item.get("sub_type", ""),
+                    "source": item.get("source", "unknown"),
+                    "answer": str(item["answer"]).strip().upper(),
+                    "pred": parse_mcq(raw), "raw": raw,
+                })
             else:
                 d_pred, f_pred = parse_ssv2_answer(raw)
                 results.append({
@@ -175,7 +232,12 @@ def main():
                     "pred_direction": d_pred, "pred_falls": f_pred, "raw": raw,
                 })
 
-    summary = score_physion(results) if args.benchmark == "physion" else score_ssv2(results)
+    if args.benchmark == "physion":
+        summary = score_physion(results)
+    elif args.benchmark == "physbench":
+        summary = score_physbench(results)
+    else:
+        summary = score_ssv2(results)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({
