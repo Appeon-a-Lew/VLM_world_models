@@ -76,9 +76,14 @@ case "$ARM" in
     ;;
 
   causal)
-    # Matched counterfactual families + paired CF task (matched episode budget)
+    # Matched counterfactual families (matched episode budget):
+    # action track adds paired CF task; multiframe track uses pure visual A,B across matched families
+    CF_TASKS="A,B,CF"
+    if [ "$TRACK" = "multiframe" ]; then
+      CF_TASKS="A,B"
+    fi
     python -m physwm.vlm.sft --config configs/sft_qwen3vl2b.yaml --data "$DATA/cf" \
-      --train-split train --tasks A,B,CF --style rollout --no-pe --seed "$SEED" \
+      --train-split train --tasks "$CF_TASKS" --style rollout --no-pe --seed "$SEED" \
       "${FRAME_ARGS[@]}" "${SFT_LIMIT[@]}" --out "$OUT"
     STYLE=rollout
     ;;

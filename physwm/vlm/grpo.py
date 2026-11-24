@@ -205,13 +205,13 @@ def main():
         prompt_len = int(prompt_inputs["input_ids"].shape[1])
         max_new = token_budget(args.style, len(ep.objects))
 
-        # 1. Sample G rollouts
+        # 1. Sample G rollouts (use no_grad, not inference_mode, so gen_ids can enter autograd)
         model.eval()
-        with torch.inference_mode():
+        with torch.no_grad():
             gen_ids = model.generate(
                 **prompt_inputs, max_new_tokens=max_new, do_sample=True,
                 temperature=args.temperature, top_p=0.95, num_return_sequences=args.group_size,
-            )
+            ).clone()
         comp_texts = processor.batch_decode(
             gen_ids[:, prompt_len:], skip_special_tokens=True, clean_up_tokenization_spaces=False
         )
