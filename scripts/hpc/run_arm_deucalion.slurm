@@ -95,6 +95,28 @@ case "$ARM" in
     STYLE=rollout
     ;;
 
+  causal_mixed)
+    # Matched 10k episode budget: 8k counterfactual families + 2k drop episodes (full scenario coverage)
+    CF_TASKS="A,B,CF"
+    if [ "$TRACK" = "multiframe" ]; then
+      CF_TASKS="A,B"
+    fi
+    python -m physwm.vlm.sft --config configs/sft_qwen3vl2b.yaml --data "$DATA/cf_mixed" \
+      --train-split train --tasks "$CF_TASKS" --style rollout --no-pe --seed "$SEED" \
+      "${FRAME_ARGS[@]}" "${SFT_LIMIT[@]}" --out "$OUT"
+    STYLE=rollout
+    ;;
+
+  cf_grpo_mixed)
+    # Counterfactual GRPO on full-coverage matched dataset (CF families + drop)
+    INIT_LORA="${INIT_LORA:-$RUNS_ROOT/${TRACK}_causal_mixed_s${SEED}/adapter}"
+    python -m physwm.vlm.grpo --config configs/sft_qwen3vl2b.yaml --data "$DATA/cf_mixed" \
+      --train-split train --init-lora "$INIT_LORA" --kl-ref "${KL_REF:-base}" \
+      --cf-mode --group-size "$GRPO_G" --style rollout --max-steps "$GRPO_STEPS" --seed "$SEED" \
+      "${FRAME_ARGS[@]}" --out "$OUT"
+    STYLE=rollout
+    ;;
+
   pcb)
     # Stage 1: standalone Physics Context Builder (Task C)
     PCB_CTX_OUT="${OUT}_ctx_builder"

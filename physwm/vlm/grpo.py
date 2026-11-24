@@ -89,6 +89,13 @@ def compute_physics_reward(
     all_err = float(np.mean(errs))
     topple_acc = float(np.mean(topple_hits))
     table_acc = float(np.mean(table_hits))
+    # Balanced topple F1 bonus so RL rewards catching true topples (minority class) rather than hedging False
+    tp = sum(1 for i, o in enumerate(ep.objects) if bool(st1[i].toppled) and tp_map.get(str(o.id)) is True)
+    fp = sum(1 for i, o in enumerate(ep.objects) if (not bool(st1[i].toppled)) and tp_map.get(str(o.id)) is True)
+    fn = sum(1 for i, o in enumerate(ep.objects) if bool(st1[i].toppled) and tp_map.get(str(o.id)) is not True)
+    has_pos_topple = (tp + fn) > 0
+    topple_f1 = (2.0 * tp / (2.0 * tp + fp + fn)) if (2 * tp + fp + fn) > 0 else 1.0
+    topple_score = (0.4 * topple_acc + 0.6 * topple_f1) if has_pos_topple else topple_acc
 
     # Intermediate step trajectory accuracy (only for rollout style)
     step_pen = 0.0
@@ -127,12 +134,13 @@ def compute_physics_reward(
             cf_err = 1.5
         cf_pen = 0.75 * cf_err
 
-    reward = -(target_err + 0.5 * all_err) - step_pen - cf_pen + 0.25 * topple_acc + 0.25 * table_acc
+    reward = -(target_err + 0.5 * all_err) - step_pen - cf_pen + 0.35 * topple_score + 0.25 * table_acc
     return float(reward), {
         "parsed": 1.0,
         "target_err": target_err,
         "all_err": all_err,
         "topple_acc": topple_acc,
+        "topple_f1": topple_f1,
         "table_acc": table_acc,
         "cf_err": cf_err,
     }
@@ -187,6 +195,7 @@ def main():
     items = load_split(args.data, args.train_split)[: args.limit]
 
     cf_pairs = []
+    non_cf_items = []
     if args.cf_mode:
         by_fam: dict[str, dict[str, tuple[Path, Episode]]] = {}
         for d, ep in items:
@@ -194,6 +203,8 @@ def main():
             if cfp.exists():
                 m = json.loads(cfp.read_text())
                 by_fam.setdefault(m["family_id"], {})[m["variant"]] = (d, ep)
+            else:
+                non_cf_items.append((d, ep))
         for fam in by_fam.values():
             if "original" in fam:
                 bd, bep = fam["original"]
@@ -202,16 +213,20 @@ def main():
                         cf_pairs.append((bd, bep, vd, vep, var))
         if not cf_pairs:
             raise ValueError("--cf-mode requires matched counterfactual families with counterfactual.json")
-        print(f"CF-GRPO enabled: {len(cf_pairs)} matched (original, variant) pairs")
+        print(f"CF-GRPO enabled: {len(cf_pairs)} matched (original, variant) pairs, {len(non_cf_items)} regular episodes", flush=True)
 
     processor = AutoProcessor.from_pretrained(cfg["model"])
     processor.tokenizer.padding_side = "left"
     model = Qwen3VLForConditionalGeneration.from_pretrained(
         cfg["model"], dtype=torch.bfloat16, attn_implementation="sdpa", device_map="cuda",
     )
-    if cfg.get("gradient_checkpointing"):
+    # On >=60 GB GPUs (A100-80GB), skip gradient checkpointing completely so KV-cache generate() runs at full speed (~10x faster).
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9 if torch.cuda.is_available() else 0.0
+    use_gc = bool(cfg.get("gradient_checkpointing")) and vram_gb < 60.0
+    if use_gc:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         model.enable_input_require_grads()
+    print(f"GPU VRAM={vram_gb:.1f} GB -> gradient_checkpointing={use_gc}", flush=True)
     lcfg = cfg["lora"]
     if args.init_lora:
         model = PeftModel.from_pretrained(model, args.init_lora, adapter_name="default", is_trainable=True)
@@ -242,13 +257,17 @@ def main():
 
     while step < args.max_steps:
         cf_anchor = None
-        use_gc = bool(cfg.get("gradient_checkpointing"))
         if use_gc:
-            model.gradient_checkpointing_disable()
+            for m in model.modules():
+                if hasattr(m, "gradient_checkpointing"):
+                    m.gradient_checkpointing = False
         model.eval()
         model.config.use_cache = True
+        if hasattr(model, "generation_config") and model.generation_config is not None:
+            model.generation_config.use_cache = True
 
-        if args.cf_mode:
+        use_cf_pair = args.cf_mode and (not non_cf_items or float(rng.random()) < 0.8)
+        if use_cf_pair:
             bd, base_ep, d, ep, variant = cf_pairs[int(rng.integers(len(cf_pairs)))]
             # Greedy anchor on original episode to measure causal delta & invariance drift
             base_imgs = input_images(bd, base_ep, frames=frames, views=(0,))
@@ -275,7 +294,8 @@ def main():
                               - np.asarray(base_ep.state_at(1.0)[base_ep.action.target].pos, float))
             cf_anchor = {"orig_pred_world": orig_world, "gt_delta_world": gt_delta_world, "variant": variant}
         else:
-            d, ep = items[int(rng.integers(len(items)))]
+            pool = non_cf_items if (args.cf_mode and non_cf_items) else items
+            d, ep = pool[int(rng.integers(len(pool)))]
 
         images = input_images(d, ep, frames=frames, views=(0,))
         p_text = prompt_text(ep, "B", style=args.style, frames=frames, include_action=include_action)
@@ -295,7 +315,9 @@ def main():
             ).clone()
         model.config.use_cache = False
         if use_gc:
-            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            for m in model.modules():
+                if hasattr(m, "gradient_checkpointing"):
+                    m.gradient_checkpointing = True
         comp_texts = processor.batch_decode(
             gen_ids[:, prompt_len:], skip_special_tokens=True, clean_up_tokenization_spaces=False
         )
@@ -348,6 +370,7 @@ def main():
             "reward": float(r_arr.mean()),
             "target_err": float(np.mean([x["target_err"] for x in infos])),
             "topple_acc": float(np.mean([x["topple_acc"] for x in infos])),
+            "topple_f1": float(np.mean([x.get("topple_f1", 0.0) for x in infos])),
             "kl": float(((kl * comp_mask).sum() / comp_mask.sum().clamp_min(1.0)).item()),
             "loss": float(loss.item() * args.grad_accum),
         })
@@ -357,7 +380,7 @@ def main():
         torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt.step(); opt.zero_grad(set_to_none=True)
         step += 1
-        if step % args.log_every == 0 or step == args.max_steps:
+        if step == 1 or step % args.log_every == 0 or step == args.max_steps:
             rec = {
                 "step": step,
                 "elapsed_s": round(time.time() - t0),
