@@ -12,8 +12,8 @@ lora:
   target_modules: '.*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)'
 
 epochs: 2
-batch_size: 4
-grad_accum: 4
+batch_size: 8
+grad_accum: 2
 lr: 2.0e-4
 weight_decay: 0.0
 warmup_frac: 0.03

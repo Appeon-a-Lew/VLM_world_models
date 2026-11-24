@@ -48,11 +48,13 @@ fi
 if [ "$DEBUG" = "1" ]; then
   SFT_LIMIT=(--limit 200 --max-steps 40)
   EVAL_LIMIT=(--limit 25)
-  GRPO_STEPS=20
+  GRPO_STEPS="${GRPO_STEPS:-8}"
+  GRPO_G="${GRPO_G:-6}"
 else
   SFT_LIMIT=()
   EVAL_LIMIT=()
-  GRPO_STEPS=500
+  GRPO_STEPS="${GRPO_STEPS:-150}"
+  GRPO_G="${GRPO_G:-6}"
 fi
 
 EVAL_SPLITS=(val_id val_ood_forces val_ood_objects val_ood_config val_ood_tilt)
@@ -61,6 +63,11 @@ echo "=== Running ARM=$ARM TRACK=$TRACK SEED=$SEED DEBUG=$DEBUG -> $OUT ==="
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
 case "$ARM" in
+  zeroshot)
+    mkdir -p "$OUT"
+    STYLE=direct
+    ;;
+
   direct)
     python -m physwm.vlm.sft --config configs/sft_qwen3vl2b.yaml --data "$DATA" \
       --train-split train --tasks A,B --style direct --no-pe --seed "$SEED" \
@@ -132,7 +139,7 @@ case "$ARM" in
     INIT_LORA="${INIT_LORA:-$RUNS_ROOT/${TRACK}_rollout_s${SEED}/adapter}"
     python -m physwm.vlm.grpo --config configs/sft_qwen3vl2b.yaml --data "$DATA" \
       --train-split train --init-lora "$INIT_LORA" --kl-ref "${KL_REF:-base}" \
-      --style rollout --max-steps "$GRPO_STEPS" --seed "$SEED" \
+      --group-size "$GRPO_G" --style rollout --max-steps "$GRPO_STEPS" --seed "$SEED" \
       "${FRAME_ARGS[@]}" --out "$OUT"
     STYLE=rollout
     ;;
@@ -142,7 +149,7 @@ case "$ARM" in
     INIT_LORA="${INIT_LORA:-$RUNS_ROOT/${TRACK}_causal_s${SEED}/adapter}"
     python -m physwm.vlm.grpo --config configs/sft_qwen3vl2b.yaml --data "$DATA/cf" \
       --train-split train --init-lora "$INIT_LORA" --kl-ref "${KL_REF:-base}" \
-      --cf-mode --style rollout --max-steps "$GRPO_STEPS" --seed "$SEED" \
+      --cf-mode --group-size "$GRPO_G" --style rollout --max-steps "$GRPO_STEPS" --seed "$SEED" \
       "${FRAME_ARGS[@]}" --out "$OUT"
     STYLE=rollout
     ;;
@@ -155,16 +162,19 @@ esac
 if [ "$ARM" != "idm" ]; then
   EXTRA_EVAL=()
   EXTRA_CF=()
-  if [ "$ARM" = "pcb" ]; then
+  LORA_ARGS=(--lora "$OUT/adapter")
+  if [ "$ARM" = "zeroshot" ]; then
+    LORA_ARGS=()
+  elif [ "$ARM" = "pcb" ]; then
     EXTRA_EVAL=(--context-file "$OUT/pred_ctx.jsonl")
     EXTRA_CF=(--context-file "$OUT/pred_ctx_cf.jsonl")
   fi
   EVAL_BS="${EVAL_BS:-48}"
   python -m physwm.vlm.infer --data "$DATA" --splits "${EVAL_SPLITS[@]}" \
-    --tasks A B --lora "$OUT/adapter" --style "$STYLE" --no-pe --batch-size "$EVAL_BS" \
+    --tasks A B "${LORA_ARGS[@]}" --style "$STYLE" --no-pe --batch-size "$EVAL_BS" \
     "${FRAME_ARGS[@]}" "${EXTRA_EVAL[@]}" "${EVAL_LIMIT[@]}" --out "$OUT/pred_ood.jsonl"
   python -m physwm.vlm.infer --data "$DATA/cf" --splits val \
-    --tasks B --lora "$OUT/adapter" --style "$STYLE" --no-pe --batch-size "$EVAL_BS" \
+    --tasks B "${LORA_ARGS[@]}" --style "$STYLE" --no-pe --batch-size "$EVAL_BS" \
     "${FRAME_ARGS[@]}" "${EXTRA_CF[@]}" --out "$OUT/pred_cf.jsonl"
 fi
 
