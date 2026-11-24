@@ -242,6 +242,12 @@ def main():
 
     while step < args.max_steps:
         cf_anchor = None
+        use_gc = bool(cfg.get("gradient_checkpointing"))
+        if use_gc:
+            model.gradient_checkpointing_disable()
+        model.eval()
+        model.config.use_cache = True
+
         if args.cf_mode:
             bd, base_ep, d, ep, variant = cf_pairs[int(rng.integers(len(cf_pairs)))]
             # Greedy anchor on original episode to measure causal delta & invariance drift
@@ -251,8 +257,6 @@ def main():
                 [build_messages(base_prompt, base_imgs)], tokenize=True,
                 add_generation_prompt=True, return_dict=True, return_tensors="pt",
             ).to("cuda")
-            model.eval()
-            model.config.use_cache = True
             with torch.no_grad():
                 base_out = model.generate(
                     **base_in, max_new_tokens=token_budget(args.style, len(base_ep.objects)),
@@ -282,9 +286,7 @@ def main():
         prompt_len = int(prompt_inputs["input_ids"].shape[1])
         max_new = token_budget(args.style, len(ep.objects))
 
-        # 1. Sample G rollouts with KV-cache enabled (~10x faster than use_cache=False)
-        model.eval()
-        model.config.use_cache = True
+        # 1. Sample G rollouts with gradient checkpointing disabled so KV-cache is truly active
         with torch.no_grad():
             gen_ids = model.generate(
                 **prompt_inputs, max_new_tokens=max_new, do_sample=True,
@@ -292,6 +294,8 @@ def main():
                 use_cache=True,
             ).clone()
         model.config.use_cache = False
+        if use_gc:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         comp_texts = processor.batch_decode(
             gen_ids[:, prompt_len:], skip_special_tokens=True, clean_up_tokenization_spaces=False
         )
