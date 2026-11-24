@@ -3,6 +3,8 @@
 # Usage: bash scripts/hpc/bootstrap_deucalion.sh
 set -euo pipefail
 
+export HF_HUB_OFFLINE=0
+export TRANSFORMERS_OFFLINE=0
 source "$(dirname "$0")/deucalion_env.sh"
 mkdir -p "$WM/cache" "$WM/hf" "$WM/data_v2" "$WM/runs_v2" "$WM/logs" "$WM/tmp"
 

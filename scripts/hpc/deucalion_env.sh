@@ -15,6 +15,9 @@ export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$WM/cache/xdg}"
 export TMPDIR="${TMPDIR:-$WM/tmp}"
 export MUJOCO_GL=egl
 export TOKENIZERS_PARALLELISM=false
+export PYTHONUNBUFFERED=1
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+export TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}"
 export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
 mkdir -p "$TMPDIR" 2>/dev/null || true
