@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=physwm-gen-v2
 #SBATCH --account=eehpc-dev-2026d11-444g
-#SBATCH --partition=dev-a100-40
+#SBATCH --partition=dev-a100-80
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=32

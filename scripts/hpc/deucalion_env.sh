@@ -5,7 +5,7 @@
 export PROJECT_DIR="${PROJECT_DIR:-/projects/EEHPC-DEV-2026D11-444}"
 export SLURM_ACCOUNT="${SLURM_ACCOUNT:-eehpc-dev-2026d11-444g}"
 export SLURM_ACCOUNT_GPU="${SLURM_ACCOUNT_GPU:-$SLURM_ACCOUNT}"
-export GPU_PARTITION="${GPU_PARTITION:-dev-a100-40}"      # dev-a100-40 / dev-a100-80 / normal-a100-40 / normal-a100-80
+export GPU_PARTITION="${GPU_PARTITION:-dev-a100-80}"      # dev-a100-80 / dev-a100-40 / normal-a100-80 / normal-a100-40
 
 export REPO_DIR="${REPO_DIR:-$HOME/adl4cv-worlmodels}"
 export WM="${WM:-$PROJECT_DIR/$USER/physwm}"

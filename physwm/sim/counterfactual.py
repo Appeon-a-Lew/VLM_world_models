@@ -154,7 +154,15 @@ def simulate_family(cfg, seed, split):
         rend = CameraRenderer(m, cam.width, cam.height)
         rgb, depth, seg = {}, {}, {}
         try:
-            rgb[(0, 0)], depth[(0, 0)], seg[(0, 0)] = rend.rgb(d), rend.depth(d), rend.seg(d)
+            if variant in ("reverse", "half", "double"):
+                # Pre-action scene at t=0 is identical to original; reuse exact pixels/depth/seg
+                # to eliminate any GPU EGL 1-LSB rasterization drift across action variants.
+                base_data = results["original"][0]
+                rgb[(0, 0)] = base_data.rgb[(0, 0)].copy()
+                depth[(0, 0)] = base_data.depth[(0, 0)].copy()
+                seg[(0, 0)] = base_data.seg[(0, 0)].copy()
+            else:
+                rgb[(0, 0)], depth[(0, 0)], seg[(0, 0)] = rend.rgb(d), rend.depth(d), rend.seg(d)
             _apply_impulse(m, d, ids[target], action)
             s = cfg["sim"]
             every = round(1 / (s["traj_hz"] * s["timestep"]))
