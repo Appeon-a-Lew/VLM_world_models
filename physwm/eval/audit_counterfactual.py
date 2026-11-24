@@ -101,6 +101,8 @@ def audit(root: Path, split: str, partial: bool = False, render_check: bool = Fa
                 assert meta["reference_episode_id"] == ref.episode_id, f"{variant} reference"
                 assert all(meta[key] == refmeta[key] for key in ("model_sha256", "state_sha256", "config_sha256")), f"{variant} provenance"
                 assert ep.action.target == ref.action.target == meta["target_id"], f"{variant} target"
+                assert ep.action.type == ref.action.type, f"{variant} action type"
+                assert ep.action.contact_offset_m == ref.action.contact_offset_m, f"{variant} contact height"
                 assert ep.action.impulse > 0 and ep.action.speed > 0, f"{variant} impulse/speed"
                 assert np.isclose(ep.action.impulse, ep.objects[ep.action.target].mass * ep.action.speed), f"{variant} impulse/mass"
                 assert all((path / file).is_file() for file in ep.files.values()), f"{variant} missing files"

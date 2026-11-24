@@ -67,13 +67,14 @@ class ObjectState:
 
 @dataclass
 class Action:
-    type: str  # "push" (tilt / drop reserved for later phases)
+    type: str  # push | tilt
     target: int  # object id
     direction_label: str  # camera-relative: left | right | away | toward
     direction_world: list[float]  # unit vector in the table plane
     impulse: float  # N*s, exact value used in simulation
     speed: float  # resulting initial speed of the target, m/s (impulse / mass)
     text: str  # natural-language action given to the model
+    contact_offset_m: float = 0.0  # application point above centre of mass, in world z
 
 
 @dataclass

@@ -1,4 +1,4 @@
-"""Simulate one push episode: sample scene + camera + action, settle, push, roll out, render."""
+"""Simulate one tabletop impulse episode: sample, settle, apply, roll out, render."""
 
 from __future__ import annotations
 
@@ -108,6 +108,44 @@ def _sample_push(rng, cfg: dict, T: np.ndarray, target_xy, other_xy) -> tuple[st
     return label, direction, float(rng.uniform(lo, hi))
 
 
+def _sample_contact_offset(rng, cfg: dict, target: ObjectSpec) -> float:
+    if "tilt" not in cfg:
+        return 0.0
+    lo, hi = cfg["tilt"]["contact_height_fraction"]
+    if not 0 < lo <= hi <= 1:
+        raise ValueError("tilt contact-height fractions must lie in (0, 1]")
+    return float(target.half_extents[2] * rng.uniform(lo, hi))
+
+
+def _impulse_action(target: ObjectSpec, label: str, direction: np.ndarray, speed: float,
+                    offset: float) -> Action:
+    impulse = target.mass * speed
+    text = (f"Push the {target.name} {DIRECTION_PHRASE[label]} "
+            f"with an impulse of {impulse:.6g} N·s")
+    if offset:
+        text += f" applied {offset:.6g} m above its centre"
+    return Action(type="tilt" if offset else "push", target=target.id, direction_label=label,
+                  direction_world=direction.tolist(), impulse=float(impulse), speed=float(speed),
+                  text=text + ".", contact_offset_m=offset)
+
+
+def _apply_impulse(model, data, body: int, action: Action) -> None:
+    direction = np.asarray(action.direction_world)
+    if action.contact_offset_m == 0.0:
+        dof = model.jnt_dofadr[model.body_jntadr[body]]
+        data.qvel[dof:dof + 3] += action.speed * direction
+        return
+
+    # Project the Cartesian impulse at the stated height into generalized momentum.
+    point = data.xipos[body] + np.array([0., 0., action.contact_offset_m])
+    momentum = np.zeros((1, model.nv))
+    mujoco.mj_applyFT(model, data, action.impulse * direction, np.zeros(3),
+                      point, body, momentum[0])
+    delta_velocity = np.empty_like(momentum)
+    mujoco.mj_solveM(model, data, delta_velocity, momentum)
+    data.qvel[:] += delta_velocity[0]
+
+
 def _states(m, d, body_ids, up_local, shapes, table_half) -> list[ObjectState]:
     out = []
     for b, up, shape in zip(body_ids, up_local, shapes):
@@ -211,15 +249,8 @@ def _simulate_once(rng, cfg: dict, seed: int, split: str) -> EpisodeData:
     target = int(rng.integers(len(objs)))
     xy = np.array([st.pos[:2] for st in s0])
     label, direction, speed = _sample_push(rng, cfg, T, xy[target], np.delete(xy, target, axis=0))
-    impulse = specs[target].mass * speed
-    text = (
-        f"Push the {specs[target].name} {DIRECTION_PHRASE[label]} "
-        f"with an impulse of {impulse:.6g} N·s."
-    )
-    action = Action(
-        type="push", target=target, direction_label=label, direction_world=direction.tolist(),
-        impulse=float(impulse), speed=speed, text=text,
-    )
+    offset = _sample_contact_offset(rng, cfg, specs[target])
+    action = _impulse_action(specs[target], label, direction, speed, offset)
 
     # observations at every configured view and frame time (frame 0 is before the push)
     frame_times = [float(t) for t in s["frame_times"]]
@@ -237,9 +268,7 @@ def _simulate_once(rng, cfg: dict, seed: int, split: str) -> EpisodeData:
 
     try:
         capture(frame_times.index(0.0))
-        # apply the impulse as an instantaneous change of the target's linear velocity
-        dof = m.jnt_dofadr[m.body_jntadr[body_ids[target]]]
-        d.qvel[dof:dof + 3] += speed * direction
+        _apply_impulse(m, d, body_ids[target], action)
 
         store_times = s["store_times"]
         every = int(round(1.0 / (s["traj_hz"] * s["timestep"])))

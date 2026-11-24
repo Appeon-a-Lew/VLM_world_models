@@ -1,4 +1,4 @@
-"""Generate matched push counterfactual families from one settled MuJoCo state."""
+"""Generate matched impulse counterfactual families from one settled MuJoCo state."""
 from __future__ import annotations
 
 import os
@@ -14,10 +14,11 @@ import numpy as np
 from PIL import Image
 
 from physwm import geometry as G
-from physwm.schema import Action, Episode, ObjectSpec
+from physwm.schema import Episode, ObjectSpec
 from physwm.sim.generate import generation_identity, prepare_split
-from physwm.sim.push import (DIRECTION_PHRASE, EpisodeData, Rejected, _camera_xml,
-                             _sample_camera, _sample_push, _states, validate_timing)
+from physwm.sim.push import (EpisodeData, Rejected, _apply_impulse, _camera_xml,
+                             _impulse_action, _sample_camera, _sample_contact_offset,
+                             _sample_push, _states, validate_timing)
 from physwm.sim.render import CameraRenderer
 from physwm.sim.scene import COLORS, SHAPE_NOUN, build_mjcf, load_config, sample_objects
 
@@ -70,7 +71,8 @@ def _prepare(cfg, seed):
             target = int(rng.integers(len(objs)))
             xy = np.array([st.pos[:2] for st in states])
             label, direction, speed = _sample_push(rng, cfg, T, xy[target], np.delete(xy, target, axis=0))
-            return m, d, xml, cam, T, ids, up, shapes, specs, target, label, direction, speed
+            offset = _sample_contact_offset(rng, cfg, specs[target])
+            return m, d, xml, cam, T, ids, up, shapes, specs, target, label, direction, speed, offset
         except (Rejected, RuntimeError):
             continue
     raise RuntimeError(f"seed {seed}: no valid scene after 20 attempts")
@@ -89,7 +91,7 @@ def simulate_family(cfg, seed, split):
     if split != family_split(seed):
         raise ValueError(f"seed {seed} belongs to {family_split(seed)}, not {split}")
     validate_timing(cfg["sim"])
-    m, d, xml, cam, T, ids, up, shapes, specs, target, label, direction, speed = _prepare(cfg, seed)
+    m, d, xml, cam, T, ids, up, shapes, specs, target, label, direction, speed, offset = _prepare(cfg, seed)
     initial = _snapshot(m, d)
     state_hash, model_hash = _hash(initial.tobytes()), _hash(xml.encode())
     original_rgba = m.geom_rgba.copy()
@@ -143,14 +145,11 @@ def simulate_family(cfg, seed, split):
         mujoco.mj_setState(m, d, initial, STATE)
         mujoco.mj_forward(m, d)
         s0 = _states(m, d, ids, up, shapes, cfg["table"]["half_size"])
-        impulse = specs[target].mass * vspeed
-        action = Action(type="push", target=target, direction_label=vlabel, direction_world=vdir.tolist(),
-                        impulse=float(impulse), speed=float(vspeed), text=f"Push the {variant_specs[target].name} {DIRECTION_PHRASE[vlabel]} with an impulse of {impulse:.6g} N·s.")
+        action = _impulse_action(variant_specs[target], vlabel, vdir, vspeed, offset)
         rend = CameraRenderer(m, cam.width, cam.height)
         try:
             rgb0, depth0, seg0 = rend.rgb(d), rend.depth(d), rend.seg(d)
-            dof = m.jnt_dofadr[m.body_jntadr[ids[target]]]
-            d.qvel[dof:dof+3] += vspeed * vdir
+            _apply_impulse(m, d, ids[target], action)
             s = cfg["sim"]
             every = round(1 / (s["traj_hz"] * s["timestep"]))
             traj_t, pos, quat = [0.], [d.xpos[ids].copy()], [d.xquat[ids].copy()]

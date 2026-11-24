@@ -9,8 +9,8 @@ import pytest
 
 from physwm import geometry as G
 from physwm.eval.metrics import per_object_rows
-from physwm.schema import Episode
-from physwm.sim.push import simulate
+from physwm.schema import Episode, ObjectSpec
+from physwm.sim.push import _apply_impulse, _impulse_action, simulate
 from physwm.sim.scene import load_config
 
 CFG = load_config(Path(__file__).parents[1] / "configs" / "sim_train.yaml")
@@ -25,6 +25,27 @@ def test_schema_roundtrip(episodes):
     ep = episodes[0].episode
     again = Episode.from_dict(json.loads(json.dumps(ep.to_dict())))
     assert again == ep
+
+
+def test_off_center_impulse_translates_and_rotates_the_body():
+    import mujoco
+
+    model = mujoco.MjModel.from_xml_string(
+        '<mujoco><worldbody><body name="target"><freejoint/>'
+        '<geom type="box" size="0.1 0.1 0.2" mass="2"/>'
+        '</body></worldbody></mujoco>'
+    )
+    body = model.body("target").id
+    target = ObjectSpec(0, "red box", "box", "red", [1, 0, 0, 1],
+                        [.1, .1, .2], 2., 500., .4)
+    for offset in (0., .1, .2):
+        data = mujoco.MjData(model)
+        mujoco.mj_forward(model, data)
+        action = _impulse_action(target, "right", np.array([1., 0., 0.]), .5, offset)
+        _apply_impulse(model, data, body, action)
+        np.testing.assert_allclose(data.qvel[:3], [.5, 0., 0.])
+        angular_velocity = offset * action.impulse / model.body_inertia[body, 1]
+        np.testing.assert_allclose(data.qvel[3:], [0., angular_velocity, 0.])
 
 
 def test_projected_centres_inside_segmentation(episodes):

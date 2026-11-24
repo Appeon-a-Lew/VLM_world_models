@@ -48,6 +48,9 @@ def load_families(items: list[tuple[Path, Episode]]) -> dict:
                 raise ValueError(f'inconsistent reference/state/model: {fid}/{variant}')
             if [o.id for o in ep.objects] != ids or ep.action.target != base.action.target:
                 raise ValueError(f'object or target identity changed: {fid}/{variant}')
+            if (ep.action.type != base.action.type
+                    or ep.action.contact_offset_m != base.action.contact_offset_m):
+                raise ValueError(f'action family or application height changed: {fid}/{variant}')
             for obj, original in zip(ep.objects, base.objects):
                 for attr in ('shape', 'half_extents', 'mass', 'density', 'friction'):
                     if getattr(obj, attr) != getattr(original, attr):

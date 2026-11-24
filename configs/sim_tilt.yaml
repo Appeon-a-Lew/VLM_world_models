@@ -1,0 +1,9 @@
+base: sim_train.yaml
+name: tilt
+
+objects:
+  shapes: [box, cylinder]
+
+tilt:
+  # Application height above centre of mass as a fraction of the target's half-height.
+  contact_height_fraction: [0.45, 0.90]
