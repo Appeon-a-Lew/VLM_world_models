@@ -24,7 +24,7 @@ mkdir -p "$OUT_DIR"
 
 if [ ! -d "$PB_DIR/video" ] && [ -f "$PB_DIR/video.zip" ]; then
   echo "=== Unzipping PhysBench video.zip ==="
-  unzip -q -o "$PB_DIR/video.zip" -d "$PB_DIR/video"
+  python -m zipfile -e "$PB_DIR/video.zip" "$PB_DIR/video"
 fi
 
 if [ ! -f "$MANIFEST" ]; then
