@@ -188,9 +188,15 @@ def make_figures(data: dict, fig_dir: Path) -> None:
     ax2.set_ylabel("Invariance Drift (cm) ↓")
     ax2.set_title("(b) Visual & Viewpoint Invariance", fontweight="bold")
     ax2.grid(axis="y", alpha=0.25)
-    handles, labels = ax1.get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", ncol=4, frameon=False, bbox_to_anchor=(0.5, 1.07))
-    fig.tight_layout()
+    # Unified deduplicated legend across both panels (includes Act GRPO & MF GRPO from ax2)
+    seen = {}
+    for ax in (ax1, ax2):
+        for h, l in zip(*ax.get_legend_handles_labels()):
+            if l not in seen:
+                seen[l] = h
+    fig.legend(list(seen.values()), list(seen.keys()), loc="upper center", ncol=5,
+               frameon=False, bbox_to_anchor=(0.5, 1.12))
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
     fig.savefig(fig_dir / "fig2_counterfactual_effects.pdf", bbox_inches="tight")
     fig.savefig(fig_dir / "fig2_counterfactual_effects.png", bbox_inches="tight")
     plt.close(fig)
