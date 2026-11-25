@@ -29,14 +29,21 @@ ARM="${ARM:-rollout}"
 TRACK="${TRACK:-action}"
 SEED="${SEED:-0}"
 DEBUG="${DEBUG:-0}"
+USE_PE="${USE_PE:-0}"
+PE_SUFFIX=""
+PE_ARGS=(--no-pe)
+if [ "$USE_PE" = "1" ]; then
+  PE_SUFFIX="_pe"
+  PE_ARGS=()
+fi
 if [ "$DEBUG" = "1" ]; then
   DATA="${DATA:-$WM/data_v2_debug}"
   RUNS_ROOT="$WM/runs_v2_debug"
-  OUT="${OUT:-$RUNS_ROOT/${TRACK}_${ARM}_s${SEED}}"
+  OUT="${OUT:-$RUNS_ROOT/${TRACK}_${ARM}${PE_SUFFIX}_s${SEED}}"
 else
   DATA="${DATA:-$WM/data_v2}"
   RUNS_ROOT="$WM/runs_v2"
-  OUT="${OUT:-$RUNS_ROOT/${TRACK}_${ARM}_s${SEED}}"
+  OUT="${OUT:-$RUNS_ROOT/${TRACK}_${ARM}${PE_SUFFIX}_s${SEED}}"
 fi
 
 if [ "$TRACK" = "multiframe" ]; then
@@ -70,14 +77,14 @@ case "$ARM" in
 
   direct)
     python -m physwm.vlm.sft --config configs/sft_qwen3vl2b.yaml --data "$DATA" \
-      --train-split train --tasks A,B --style direct --no-pe --seed "$SEED" \
+      --train-split train --tasks A,B --style direct "${PE_ARGS[@]}" --seed "$SEED" \
       "${FRAME_ARGS[@]}" "${SFT_LIMIT[@]}" --out "$OUT"
     STYLE=direct
     ;;
 
   rollout)
     python -m physwm.vlm.sft --config configs/sft_qwen3vl2b.yaml --data "$DATA" \
-      --train-split train --tasks A,B --style rollout --no-pe --seed "$SEED" \
+      --train-split train --tasks A,B --style rollout "${PE_ARGS[@]}" --seed "$SEED" \
       "${FRAME_ARGS[@]}" "${SFT_LIMIT[@]}" --out "$OUT"
     STYLE=rollout
     ;;
@@ -90,7 +97,7 @@ case "$ARM" in
       CF_TASKS="A,B"
     fi
     python -m physwm.vlm.sft --config configs/sft_qwen3vl2b.yaml --data "$DATA/cf" \
-      --train-split train --tasks "$CF_TASKS" --style rollout --no-pe --seed "$SEED" \
+      --train-split train --tasks "$CF_TASKS" --style rollout "${PE_ARGS[@]}" --seed "$SEED" \
       "${FRAME_ARGS[@]}" "${SFT_LIMIT[@]}" --out "$OUT"
     STYLE=rollout
     ;;
@@ -102,7 +109,7 @@ case "$ARM" in
       CF_TASKS="A,B"
     fi
     python -m physwm.vlm.sft --config configs/sft_qwen3vl2b.yaml --data "$DATA/cf_mixed" \
-      --train-split train --tasks "$CF_TASKS" --style rollout --no-pe --seed "$SEED" \
+      --train-split train --tasks "$CF_TASKS" --style rollout "${PE_ARGS[@]}" --seed "$SEED" \
       "${FRAME_ARGS[@]}" "${SFT_LIMIT[@]}" --out "$OUT"
     STYLE=rollout
     ;;
@@ -193,10 +200,10 @@ if [ "$ARM" != "idm" ]; then
   fi
   EVAL_BS="${EVAL_BS:-48}"
   python -m physwm.vlm.infer --data "$DATA" --splits "${EVAL_SPLITS[@]}" \
-    --tasks A B "${LORA_ARGS[@]}" --style "$STYLE" --no-pe --batch-size "$EVAL_BS" \
+    --tasks A B "${LORA_ARGS[@]}" --style "$STYLE" "${PE_ARGS[@]}" --batch-size "$EVAL_BS" \
     "${FRAME_ARGS[@]}" "${EXTRA_EVAL[@]}" "${EVAL_LIMIT[@]}" --out "$OUT/pred_ood.jsonl"
   python -m physwm.vlm.infer --data "$DATA/cf" --splits val \
-    --tasks B "${LORA_ARGS[@]}" --style "$STYLE" --no-pe --batch-size "$EVAL_BS" \
+    --tasks B "${LORA_ARGS[@]}" --style "$STYLE" "${PE_ARGS[@]}" --batch-size "$EVAL_BS" \
     "${FRAME_ARGS[@]}" "${EXTRA_CF[@]}" --out "$OUT/pred_cf.jsonl"
 fi
 
