@@ -1,0 +1,17 @@
+# PhysWM v3 OOD spatial layout & camera viewpoint (4-5 dense corner objects + 12-25 deg elevation).
+base: sim_v3_train.yaml
+name: v3_ood_config
+
+scenario_probs:
+  push: 0.5
+  stack: 0.3
+  drop: 0.2
+
+objects:
+  count: [4, 5]
+  min_gap: 0.01
+  region: [0.12, 0.10]
+  region_center: [0.30, 0.18]
+
+camera:
+  elevation: [12, 25]

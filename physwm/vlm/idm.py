@@ -248,6 +248,54 @@ def cmd_rerank(args):
     print("wrote", out_path)
 
 
+def aggregate_candidates(ep: Episode, candidates: list[dict], mode: str = "mean") -> dict:
+    """Self-consistency control over K stochastic candidates (unweighted mean/median 3D centre
+    + majority-vote discrete outcomes), isolating IDM verifier skill from sampling diversity.
+    """
+    valid = [c for c in candidates if c.get("parsed")]
+    if not valid:
+        return dict(candidates[0])
+    reducer = np.mean if mode == "mean" else np.median
+    objects: dict[str, list[float] | None] = {}
+    extents: dict[str, list[float] | None] = {}
+    on_table: dict[str, bool | None] = {}
+    toppled: dict[str, bool | None] = {}
+    for o in ep.objects:
+        k = str(o.id)
+        pts = [np.asarray(c["objects"][k], float) for c in valid
+               if (c.get("objects") or {}).get(k) is not None]
+        objects[k] = reducer(pts, axis=0).tolist() if pts else None
+        exts = [np.asarray(c["extents"][k], float) for c in valid
+                if (c.get("extents") or {}).get(k) is not None]
+        extents[k] = reducer(exts, axis=0).tolist() if exts else None
+        ots = [bool(c["on_table"][k]) for c in valid
+               if (c.get("on_table") or {}).get(k) is not None]
+        on_table[k] = (sum(ots) * 2 >= len(ots)) if ots else None
+        tps = [bool(c["toppled"][k]) for c in valid
+               if (c.get("toppled") or {}).get(k) is not None]
+        toppled[k] = (sum(tps) * 2 >= len(tps)) if tps else None
+    out = dict(valid[0])
+    out.update(objects=objects, extents=extents, on_table=on_table, toppled=toppled,
+               parsed=any(v is not None for v in objects.values()),
+               aggregation=mode, n_valid_candidates=len(valid))
+    return out
+
+
+def cmd_aggregate(args):
+    episodes = {ep.episode_id: ep for sp in args.splits for _, ep in load_split(args.data, sp)}
+    preds = load_predictions(args.candidates)
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w") as f:
+        for rec in preds:
+            if rec.get("task") != "B" or rec["episode_id"] not in episodes or not rec.get("candidates"):
+                f.write(json.dumps(rec) + "\n")
+                continue
+            ep = episodes[rec["episode_id"]]
+            f.write(json.dumps(aggregate_candidates(ep, rec["candidates"], mode=args.mode)) + "\n")
+    print("wrote", out_path)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Inverse Dynamics Verifier & Best-of-K Reranker")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -270,11 +318,20 @@ def main():
     rr.add_argument("--lora", required=True)
     rr.add_argument("--out", required=True)
 
+    ag = sub.add_parser("aggregate")
+    ag.add_argument("--data", required=True)
+    ag.add_argument("--splits", nargs="+", required=True)
+    ag.add_argument("--candidates", required=True)
+    ag.add_argument("--mode", choices=("mean", "median"), default="mean")
+    ag.add_argument("--out", required=True)
+
     args = ap.parse_args()
     if args.cmd == "train":
         cmd_train(args)
-    else:
+    elif args.cmd == "rerank":
         cmd_rerank(args)
+    else:
+        cmd_aggregate(args)
 
 
 if __name__ == "__main__":

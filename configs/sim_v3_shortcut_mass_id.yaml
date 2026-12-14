@@ -1,0 +1,3 @@
+# PhysWM v3 Collision-Mass Shortcut (ID test): same warm=heavy, cool=light mapping as train.
+base: sim_v3_shortcut_mass_train.yaml
+name: v3_shortcut_mass_id

@@ -6,3 +6,4 @@ runs/
 outputs/
 *.egg-info/
 MUJOCO_LOG.TXT
+samples_external/

@@ -40,10 +40,11 @@ from physwm.vlm.prompts import (CTX_TASK, IDP_TASK, IDP_TIME, build_messages, id
 
 
 def load_model(model_id: str, lora: str | None = None):
-    from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+    from transformers import AutoModelForImageTextToText, AutoProcessor
 
-    model = Qwen3VLForConditionalGeneration.from_pretrained(
-        model_id, dtype=torch.bfloat16, attn_implementation="sdpa", device_map="cuda"
+    dev_map = "auto" if torch.cuda.device_count() > 1 else "cuda"
+    model = AutoModelForImageTextToText.from_pretrained(
+        model_id, dtype=torch.bfloat16, attn_implementation="sdpa", device_map=dev_map
     )
     if lora:
         from peft import PeftModel
@@ -89,10 +90,16 @@ def load_pe_for(model, lora: str | None, enabled: bool):
 def generate(model, processor, batch_msgs: list[list[dict]], max_new_tokens: int,
              num_samples: int = 1, temperature: float = 0.7) -> list[list[str]]:
     """Return ``len(batch_msgs)`` lists of ``num_samples`` decoded strings."""
-    inputs = processor.apply_chat_template(
-        batch_msgs, tokenize=True, add_generation_prompt=True, return_dict=True,
+    tpl_kwargs: dict = dict(
+        tokenize=True, add_generation_prompt=True, return_dict=True,
         return_tensors="pt", processor_kwargs={"padding": True},
-    ).to(model.device)
+    )
+    chat_tpl = getattr(processor, "chat_template", None) or getattr(
+        getattr(processor, "tokenizer", None), "chat_template", None
+    ) or ""
+    if "enable_thinking" in chat_tpl:
+        tpl_kwargs["enable_thinking"] = False
+    inputs = processor.apply_chat_template(batch_msgs, **tpl_kwargs).to(model.device)
     gen_kwargs = dict(max_new_tokens=max_new_tokens)
     if num_samples > 1:
         gen_kwargs.update(do_sample=True, temperature=temperature, top_p=0.95,

@@ -1,0 +1,25 @@
+# Exact compute-equivalent config for 16 GB GPUs (RTX 5080):
+# batch_size=4 x grad_accum=4 == 16 effective batch size (identical to A100's 8 x 2).
+model: Qwen/Qwen3-VL-2B-Instruct
+data: /var/tmp/toyi/v3/data
+train_split: train_iid_matched
+tasks: [A, B]
+out: /var/tmp/toyi/v3/runs/out
+
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: '.*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)'
+
+epochs: 2
+batch_size: 4
+grad_accum: 4
+lr: 2.0e-4
+weight_decay: 0.0
+warmup_frac: 0.03
+gradient_checkpointing: true
+num_workers: 4
+log_every: 20
+save_every: 500
+seed: 0

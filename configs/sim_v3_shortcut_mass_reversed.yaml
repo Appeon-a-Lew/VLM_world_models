@@ -1,0 +1,18 @@
+# PhysWM v3 Collision-Mass Shortcut (reversed test): warm=light, cool=heavy.
+base: sim_v3_shortcut_mass_train.yaml
+name: v3_shortcut_mass_reversed
+
+objects:
+  color_density_map:
+    red: [200, 350]
+    orange: [200, 350]
+    yellow: [200, 350]
+    pink: [200, 350]
+    brown: [200, 350]
+    purple: [200, 350]
+    blue: [950, 1200]
+    cyan: [950, 1200]
+    green: [950, 1200]
+    white: [950, 1200]
+    gray: [950, 1200]
+    black: [950, 1200]

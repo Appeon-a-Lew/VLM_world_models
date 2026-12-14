@@ -53,7 +53,17 @@ class EpisodeData:
 def _sample_camera(rng, cfg: dict, lookat: np.ndarray) -> tuple[Camera, np.ndarray]:
     c = cfg["camera"]
     az = np.radians(rng.uniform(*c["azimuth"]))
-    el = np.radians(rng.uniform(*c["elevation"]))
+    if "elevation_choices" in c:
+        choices = c["elevation_choices"]
+        if "elevation_weights" in c:
+            w = np.asarray(c["elevation_weights"], dtype=float)
+            w /= w.sum()
+            el_lo, el_hi = choices[int(rng.choice(len(choices), p=w))]
+        else:
+            el_lo, el_hi = choices[int(rng.integers(len(choices)))]
+        el = np.radians(rng.uniform(el_lo, el_hi))
+    else:
+        el = np.radians(rng.uniform(*c["elevation"]))
     dist = rng.uniform(*c["distance"])
     target = lookat + np.r_[rng.uniform(-1, 1, 2) * c["lookat_jitter"], 0.0]
     eye = target + dist * np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)])
@@ -114,7 +124,13 @@ def _sample_push(rng, cfg: dict, T: np.ndarray, target_xy, other_xy) -> tuple[st
     rot = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
     direction = rot @ base
     if "speed_choices" in p:
-        lo, hi = p["speed_choices"][int(rng.integers(len(p["speed_choices"])))]
+        choices = p["speed_choices"]
+        if "speed_weights" in p:
+            w = np.asarray(p["speed_weights"], dtype=float)
+            w /= w.sum()
+            lo, hi = choices[int(rng.choice(len(choices), p=w))]
+        else:
+            lo, hi = choices[int(rng.integers(len(choices)))]
     else:
         lo, hi = p["speed"]
     return label, direction, float(rng.uniform(lo, hi))

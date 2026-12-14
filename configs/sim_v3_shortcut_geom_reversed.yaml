@@ -1,0 +1,18 @@
+# PhysWM v3 Geometric-Stability Shortcut (reversed test): warm = short/stable, cool = tall/unstable.
+base: sim_v3_shortcut_geom_train.yaml
+name: v3_shortcut_geom_reversed
+
+objects:
+  color_aspect_map:
+    red: [0.45, 0.85]
+    orange: [0.45, 0.85]
+    yellow: [0.45, 0.85]
+    pink: [0.45, 0.85]
+    brown: [0.45, 0.85]
+    purple: [0.45, 0.85]
+    blue: [1.8, 2.5]
+    cyan: [1.8, 2.5]
+    green: [1.8, 2.5]
+    white: [1.8, 2.5]
+    gray: [1.8, 2.5]
+    black: [1.8, 2.5]

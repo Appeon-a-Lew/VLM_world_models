@@ -30,6 +30,11 @@ TRACK="${TRACK:-action}"
 SEED="${SEED:-0}"
 DEBUG="${DEBUG:-0}"
 USE_PE="${USE_PE:-0}"
+CONFIG="${CONFIG:-configs/sft_qwen3vl2b.yaml}"
+MODEL_ID="${MODEL_ID:-Qwen/Qwen3-VL-2B-Instruct}"
+RUN_PREFIX="${RUN_PREFIX:-}"
+EVAL_REAL="${EVAL_REAL:-0}"
+REAL_BS="${REAL_BS:-24}"
 PE_SUFFIX=""
 PE_ARGS=(--no-pe)
 if [ "$USE_PE" = "1" ]; then
@@ -39,11 +44,11 @@ fi
 if [ "$DEBUG" = "1" ]; then
   DATA="${DATA:-$WM/data_v2_debug}"
   RUNS_ROOT="$WM/runs_v2_debug"
-  OUT="${OUT:-$RUNS_ROOT/${TRACK}_${ARM}${PE_SUFFIX}_s${SEED}}"
+  OUT="${OUT:-$RUNS_ROOT/${RUN_PREFIX}${TRACK}_${ARM}${PE_SUFFIX}_s${SEED}}"
 else
   DATA="${DATA:-$WM/data_v2}"
   RUNS_ROOT="$WM/runs_v2"
-  OUT="${OUT:-$RUNS_ROOT/${TRACK}_${ARM}${PE_SUFFIX}_s${SEED}}"
+  OUT="${OUT:-$RUNS_ROOT/${RUN_PREFIX}${TRACK}_${ARM}${PE_SUFFIX}_s${SEED}}"
 fi
 
 if [ "$TRACK" = "multiframe" ]; then
@@ -76,14 +81,14 @@ case "$ARM" in
     ;;
 
   direct)
-    python -m physwm.vlm.sft --config configs/sft_qwen3vl2b.yaml --data "$DATA" \
+    python -m physwm.vlm.sft --config "$CONFIG" --model "$MODEL_ID" --data "$DATA" \
       --train-split train --tasks A,B --style direct "${PE_ARGS[@]}" --seed "$SEED" \
       "${FRAME_ARGS[@]}" "${SFT_LIMIT[@]}" --out "$OUT"
     STYLE=direct
     ;;
 
   rollout)
-    python -m physwm.vlm.sft --config configs/sft_qwen3vl2b.yaml --data "$DATA" \
+    python -m physwm.vlm.sft --config "$CONFIG" --model "$MODEL_ID" --data "$DATA" \
       --train-split train --tasks A,B --style rollout "${PE_ARGS[@]}" --seed "$SEED" \
       "${FRAME_ARGS[@]}" "${SFT_LIMIT[@]}" --out "$OUT"
     STYLE=rollout
@@ -96,7 +101,7 @@ case "$ARM" in
     if [ "$TRACK" = "multiframe" ]; then
       CF_TASKS="A,B"
     fi
-    python -m physwm.vlm.sft --config configs/sft_qwen3vl2b.yaml --data "$DATA/cf" \
+    python -m physwm.vlm.sft --config "$CONFIG" --model "$MODEL_ID" --data "$DATA/cf" \
       --train-split train --tasks "$CF_TASKS" --style rollout "${PE_ARGS[@]}" --seed "$SEED" \
       "${FRAME_ARGS[@]}" "${SFT_LIMIT[@]}" --out "$OUT"
     STYLE=rollout
@@ -108,7 +113,7 @@ case "$ARM" in
     if [ "$TRACK" = "multiframe" ]; then
       CF_TASKS="A,B"
     fi
-    python -m physwm.vlm.sft --config configs/sft_qwen3vl2b.yaml --data "$DATA/cf_mixed" \
+    python -m physwm.vlm.sft --config "$CONFIG" --model "$MODEL_ID" --data "$DATA/cf_mixed" \
       --train-split train --tasks "$CF_TASKS" --style rollout "${PE_ARGS[@]}" --seed "$SEED" \
       "${FRAME_ARGS[@]}" "${SFT_LIMIT[@]}" --out "$OUT"
     STYLE=rollout
@@ -199,10 +204,10 @@ if [ "$ARM" != "idm" ]; then
     EXTRA_CF=(--context-file "$OUT/pred_ctx_cf.jsonl")
   fi
   EVAL_BS="${EVAL_BS:-48}"
-  python -m physwm.vlm.infer --data "$DATA" --splits "${EVAL_SPLITS[@]}" \
+  python -m physwm.vlm.infer --model "$MODEL_ID" --data "$DATA" --splits "${EVAL_SPLITS[@]}" \
     --tasks A B "${LORA_ARGS[@]}" --style "$STYLE" "${PE_ARGS[@]}" --batch-size "$EVAL_BS" \
     "${FRAME_ARGS[@]}" "${EXTRA_EVAL[@]}" "${EVAL_LIMIT[@]}" --out "$OUT/pred_ood.jsonl"
-  python -m physwm.vlm.infer --data "$DATA/cf" --splits val \
+  python -m physwm.vlm.infer --model "$MODEL_ID" --data "$DATA/cf" --splits val \
     --tasks B "${LORA_ARGS[@]}" --style "$STYLE" "${PE_ARGS[@]}" --batch-size "$EVAL_BS" \
     "${FRAME_ARGS[@]}" "${EXTRA_CF[@]}" --out "$OUT/pred_cf.jsonl"
 fi
@@ -213,5 +218,18 @@ if [ "$DEBUG" != "1" ]; then
 fi
 python -m physwm.eval.counterfactual --data "$DATA/cf" --splits val \
   --pred "${ARM}=$OUT/pred_cf.jsonl" --static --out "$OUT/cf_report"
+
+if [ "$EVAL_REAL" = "1" ] && [ "$DEBUG" != "1" ]; then
+  RUN_NAME="$(basename "$OUT")"
+  mkdir -p "$RUNS_ROOT/physion_eval" "$RUNS_ROOT/physbench_eval"
+  python -m physwm.eval.real_video --benchmark physion \
+    --manifest "$WM/real_videos/physion/manifest.jsonl" \
+    --model "$MODEL_ID" "${LORA_ARGS[@]}" --batch-size "$REAL_BS" \
+    --out "$RUNS_ROOT/physion_eval/${RUN_NAME}.json"
+  python -m physwm.eval.real_video --benchmark physbench \
+    --manifest "$WM/real_videos/physbench/manifest_real.jsonl" \
+    --model "$MODEL_ID" "${LORA_ARGS[@]}" --batch-size "$REAL_BS" \
+    --out "$RUNS_ROOT/physbench_eval/${RUN_NAME}.json"
+fi
 
 echo "=== Completed ARM=$ARM TRACK=$TRACK SEED=$SEED ==="

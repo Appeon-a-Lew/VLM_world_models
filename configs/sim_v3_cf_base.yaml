@@ -1,0 +1,9 @@
+# PhysWM v3 counterfactual family base config.
+# Push/stack ratio 0.5625:0.4375 equals 45:35, so mixing 80% CF + 20% drops yields
+# the exact 45% push / 35% stack / 20% drop scenario mix of train and train_iid_matched.
+base: sim_v3_train.yaml
+name: v3_cf_base
+
+scenario_probs:
+  push: 0.5625
+  stack: 0.4375

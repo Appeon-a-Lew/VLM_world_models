@@ -1,0 +1,13 @@
+# PhysWM v3 honestly named OOD high-contact torque push (off-center impulse above CoM).
+base: sim_v3_train.yaml
+name: v3_ood_torque
+
+scenario_probs:
+  tilt: 1.0
+
+objects:
+  shapes: [box, cylinder]
+  aspect: [1.0, 2.4]
+
+tilt:
+  contact_height_fraction: [0.55, 0.92]

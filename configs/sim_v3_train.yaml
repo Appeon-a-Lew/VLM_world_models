@@ -1,0 +1,8 @@
+# PhysWM v3 standard training config (narrow speed support [0.50, 1.00] m/s).
+# Every counterfactual variant (0.5x half -> [0.25, 0.50], 2x double -> [1.00, 2.00])
+# stays strictly inside [0.25, 2.00] m/s, guaranteeing ZERO overlap with val_ood_forces.
+base: sim_v2_train.yaml
+name: v3_train
+
+push:
+  speed: [0.50, 1.00]

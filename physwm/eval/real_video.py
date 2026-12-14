@@ -117,6 +117,29 @@ def ssv2_prompt(action: str) -> str:
     )
 
 
+def _roc_auc(labels: list[bool], scores: list[float]) -> float:
+    """Exact rank-based ROC-AUC (handles ties with average ranks; returns NaN if single class)."""
+    y = np.asarray(labels, dtype=bool)
+    s = np.asarray(scores, dtype=float)
+    n_pos = int(y.sum())
+    n_neg = int((~y).sum())
+    if n_pos == 0 or n_neg == 0:
+        return float("nan")
+    order = np.argsort(s)
+    s_sorted = s[order]
+    ranks = np.empty(len(s), dtype=float)
+    i = 0
+    while i < len(s):
+        j = i
+        while j + 1 < len(s) and s_sorted[j + 1] == s_sorted[i]:
+            j += 1
+        avg_rank = 0.5 * (i + j) + 1.0
+        ranks[order[i:j + 1]] = avg_rank
+        i = j + 1
+    sum_pos_ranks = float(ranks[y].sum())
+    return float((sum_pos_ranks - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+
+
 def score_physion(records: list[dict]) -> dict:
     by_scen: dict[str, list[dict]] = defaultdict(list)
     for r in records:
@@ -126,14 +149,23 @@ def score_physion(records: list[dict]) -> dict:
         parsed = [r for r in rows if r["pred"] is not None]
         acc = float(np.mean([r["pred"] == r["label"] for r in parsed])) if parsed else float("nan")
         tp = sum(1 for r in parsed if r["label"] and r["pred"])
+        tn = sum(1 for r in parsed if (not r["label"]) and (not r["pred"]))
         fp = sum(1 for r in parsed if (not r["label"]) and r["pred"])
         fn = sum(1 for r in parsed if r["label"] and (not r["pred"]))
         f1 = float(2 * tp / (2 * tp + fp + fn)) if (2 * tp + fp + fn) > 0 else float("nan")
+        tpr = tp / (tp + fn) if (tp + fn) > 0 else float("nan")
+        tnr = tn / (tn + fp) if (tn + fp) > 0 else float("nan")
+        bal_acc = float(0.5 * (tpr + tnr)) if np.isfinite(tpr) and np.isfinite(tnr) else float("nan")
+        scored_m = [r for r in rows if r.get("yes_margin") is not None and np.isfinite(r["yes_margin"])]
+        auroc = (_roc_auc([bool(r["label"]) for r in scored_m], [float(r["yes_margin"]) for r in scored_m])
+                 if scored_m else float("nan"))
         return {
             "n": len(rows),
             "parse_rate": len(parsed) / len(rows) if rows else 0.0,
             "acc": acc,
+            "bal_acc": bal_acc,
             "f1": f1,
+            "auroc": auroc,
         }
 
     return {
@@ -177,6 +209,59 @@ def score_physbench(records: list[dict]) -> dict:
     }
 
 
+def _load_model(model_id: str, lora: str | None = None):
+    """Load base model + optional LoRA adapter."""
+    import torch
+    from transformers import AutoModelForImageTextToText, AutoProcessor
+
+    dev_map = "auto" if torch.cuda.device_count() > 1 else "cuda"
+    model = AutoModelForImageTextToText.from_pretrained(
+        model_id, dtype=torch.bfloat16, attn_implementation="sdpa", device_map=dev_map
+    )
+    if lora:
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(model, lora)
+        model = model.merge_and_unload()
+    model.eval()
+    processor = AutoProcessor.from_pretrained(model_id)
+    processor.tokenizer.padding_side = "left"
+    return model, processor
+
+
+def _yes_no_margins(model, processor, batch_msgs: list[list[dict]]) -> list[float]:
+    """Compute threshold-invariant log P('yes') - log P('no') after the JSON prefix '{"answer": "'."""
+    import torch
+    import torch.nn.functional as F
+
+    tok = processor.tokenizer
+    yes_ids = [tok.encode(s, add_special_tokens=False)[0] for s in ("yes", "Yes")]
+    no_ids = [tok.encode(s, add_special_tokens=False)[0] for s in ("no", "No")]
+    prefix_ids = tok.encode('{"answer": "', add_special_tokens=False)
+
+    tpl_kwargs: dict = dict(
+        tokenize=True, add_generation_prompt=True, return_dict=True,
+        return_tensors="pt", processor_kwargs={"padding": True},
+    )
+    chat_tpl = getattr(processor, "chat_template", None) or getattr(tok, "chat_template", None) or ""
+    if "enable_thinking" in chat_tpl:
+        tpl_kwargs["enable_thinking"] = False
+    inputs = processor.apply_chat_template(batch_msgs, **tpl_kwargs).to(model.device)
+    B = inputs["input_ids"].shape[0]
+    pref = torch.tensor(prefix_ids, dtype=inputs["input_ids"].dtype, device=model.device).unsqueeze(0).repeat(B, 1)
+    inputs["input_ids"] = torch.cat([inputs["input_ids"], pref], dim=1)
+    inputs["attention_mask"] = torch.cat([inputs["attention_mask"], torch.ones_like(pref)], dim=1)
+    if "mm_token_type_ids" in inputs:
+        zeros = torch.zeros((B, pref.shape[1]), dtype=inputs["mm_token_type_ids"].dtype, device=model.device)
+        inputs["mm_token_type_ids"] = torch.cat([inputs["mm_token_type_ids"], zeros], dim=1)
+    with torch.inference_mode():
+        logits = model(**inputs).logits[:, -1, :].float()
+        logp = F.log_softmax(logits, dim=-1)
+        lp_yes = torch.logsumexp(logp[:, list(set(yes_ids))], dim=-1)
+        lp_no = torch.logsumexp(logp[:, list(set(no_ids))], dim=-1)
+        return (lp_yes - lp_no).cpu().tolist()
+
+
 def main():
     ap = argparse.ArgumentParser(description="Zero-shot real-video transfer evaluation")
     ap.add_argument("--benchmark", required=True, choices=["physion", "ssv2", "physbench"])
@@ -188,12 +273,12 @@ def main():
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
-    from physwm.vlm.infer import generate, load_model
+    from physwm.vlm.infer import generate
 
     items = [json.loads(line) for line in Path(args.manifest).read_text().splitlines() if line.strip()]
     if args.limit:
         items = items[: args.limit]
-    model, processor = load_model(args.model, args.lora)
+    model, processor = _load_model(args.model, args.lora)
     results = []
 
     for i in tqdm(range(0, len(items), args.batch_size), desc=args.benchmark):
@@ -209,12 +294,14 @@ def main():
                 text = ssv2_prompt(item["action"])
             msgs.append(build_messages(text, imgs))
         outs = generate(model, processor, msgs, max_new_tokens=64)
-        for item, samples in zip(chunk, outs):
+        margins = _yes_no_margins(model, processor, msgs) if args.benchmark == "physion" else [None] * len(chunk)
+        for item, samples, margin in zip(chunk, outs, margins):
             raw = samples[0]
             if args.benchmark == "physion":
                 results.append({
                     "id": item["id"], "scenario": item.get("scenario", "all"),
-                    "label": bool(item["label"]), "pred": parse_yes_no(raw), "raw": raw,
+                    "label": bool(item["label"]), "pred": parse_yes_no(raw),
+                    "yes_margin": float(margin) if margin is not None else None, "raw": raw,
                 })
             elif args.benchmark == "physbench":
                 results.append({

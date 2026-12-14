@@ -38,7 +38,43 @@ from pathlib import Path
 import numpy as np
 import torch
 import yaml
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
+
+
+class FamilyGroupedSampler(Sampler[int]):
+    """Group samples belonging to the same counterfactual family into adjacent indices so
+    matched interventions (original, reverse, half, double, recolor, elevation) co-occur
+    within the same mini-batch/gradient accumulation step, while shuffling group order each epoch.
+    """
+
+    def __init__(self, samples: list[tuple[Path, object, str]], seed: int = 0):
+        self.seed = int(seed)
+        self._epoch = 0
+        groups: dict[str, list[int]] = {}
+        for idx, (d, ep, task) in enumerate(samples):
+            cfp = d / "counterfactual.json"
+            if cfp.exists():
+                fid = json.loads(cfp.read_text())["family_id"]
+                key = f"fam:{fid}:{task}"
+            else:
+                key = f"ep:{ep.episode_id}:{task}:{idx}"
+            groups.setdefault(key, []).append(idx)
+        self.groups = [groups[k] for k in sorted(groups)]
+        self._n = len(samples)
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __iter__(self):
+        rng = np.random.default_rng(self.seed + self._epoch)
+        self._epoch += 1
+        order = rng.permutation(len(self.groups))
+        out: list[int] = []
+        for g_idx in order:
+            members = list(self.groups[int(g_idx)])
+            rng.shuffle(members)
+            out.extend(members)
+        return iter(out)
 
 from physwm.eval.metrics import NEXT_FRAME_TASK, task_time
 from physwm.schema import load_split
@@ -193,6 +229,7 @@ class Collator:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
+    ap.add_argument("--model", default=None, help="override base model id from config")
     ap.add_argument("--limit", type=int, default=None, help="use only the first N train episodes")
     ap.add_argument("--epochs", type=float, default=None)
     ap.add_argument("--out", default=None)
@@ -216,11 +253,15 @@ def main():
     ap.add_argument("--max-steps", type=int, default=None,
                     help="exact optimizer-step target for matched-steps arm comparisons "
                          "(extends shorter arms, caps longer ones)")
+    ap.add_argument("--family-batch", action="store_true",
+                    help="group matched counterfactual family members into adjacent batch slots")
     ap.add_argument("--plan", action="store_true",
                     help="print per-task sample counts and the natural/pinned optimizer "
                          "steps, then exit (no model, no GPU)")
     args = ap.parse_args()
     cfg = yaml.safe_load(Path(args.config).read_text())
+    if args.model is not None:
+        cfg["model"] = args.model
     if args.seed is not None:
         cfg["seed"] = args.seed
     if args.epochs is not None:
@@ -286,11 +327,11 @@ def main():
     np.random.seed(cfg["seed"])
 
     from peft import LoraConfig, get_peft_model
-    from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+    from transformers import AutoModelForImageTextToText, AutoProcessor
 
     processor = AutoProcessor.from_pretrained(cfg["model"])
     processor.tokenizer.padding_side = "right"
-    model = Qwen3VLForConditionalGeneration.from_pretrained(
+    model = AutoModelForImageTextToText.from_pretrained(
         cfg["model"], dtype=torch.bfloat16, attn_implementation="sdpa", device_map="cuda"
     )
     if cfg.get("gradient_checkpointing"):
@@ -320,9 +361,15 @@ def main():
     print("example target-masked sample:\n", processor.tokenizer.decode(
         [t for t in collate([ds[0]])["labels"][0].tolist() if t != -100]))
     nw = cfg["num_workers"] if args.num_workers is None else args.num_workers
-    dl = DataLoader(ds, batch_size=cfg["batch_size"], shuffle=True, num_workers=nw,
-                    collate_fn=collate, drop_last=len(ds) >= cfg["batch_size"],
-                    persistent_workers=nw > 0)
+    if args.family_batch:
+        sampler = FamilyGroupedSampler(ds.samples, seed=cfg["seed"])
+        dl = DataLoader(ds, batch_size=cfg["batch_size"], sampler=sampler, num_workers=nw,
+                        collate_fn=collate, drop_last=len(ds) >= cfg["batch_size"],
+                        persistent_workers=nw > 0)
+    else:
+        dl = DataLoader(ds, batch_size=cfg["batch_size"], shuffle=True, num_workers=nw,
+                        collate_fn=collate, drop_last=len(ds) >= cfg["batch_size"],
+                        persistent_workers=nw > 0)
 
     accum = cfg["grad_accum"]
     total_steps = max(1, math.ceil(len(dl) * cfg["epochs"] / accum))

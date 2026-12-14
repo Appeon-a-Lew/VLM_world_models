@@ -1,0 +1,6 @@
+# PhysWM v3 pure-drop split used to assemble the matched-budget cf_mixed training set.
+base: sim_v3_train.yaml
+name: v3_drops
+
+scenario_probs:
+  drop: 1.0

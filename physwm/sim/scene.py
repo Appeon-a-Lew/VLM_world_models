@@ -39,13 +39,17 @@ SHAPE_NOUN = {
 }
 
 
+# Mapping keys that define a complete distribution/table and must replace rather than deep-merge.
+_REPLACE_KEYS = frozenset({"scenario_probs", "color_density_map", "color_aspect_map"})
+
+
 def _merge(base: dict, over: dict) -> dict:
     out = copy.deepcopy(base)
     for k, v in over.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
+        if k not in _REPLACE_KEYS and isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _merge(out[k], v)
         else:
-            out[k] = v
+            out[k] = copy.deepcopy(v)
     return out
 
 
@@ -86,9 +90,17 @@ def _sample_density(rng, ocfg: dict, color: str) -> float:
     return _uniform(rng, ocfg["density"])
 
 
+def _sample_aspect(rng, ocfg: dict, color: str) -> float:
+    """Sample height/radius aspect ratio, optionally conditioned on color for geometric shortcuts."""
+    cmap = ocfg.get("color_aspect_map")
+    if cmap and color in cmap:
+        return _uniform(rng, cmap[color])
+    return _uniform(rng, ocfg["aspect"])
+
+
 def _sample_object(rng, ocfg: dict, shape: str, color: str) -> ObjSample:
     r = _uniform(rng, ocfg["half_size"])
-    aspect = _uniform(rng, ocfg["aspect"])
+    aspect = _sample_aspect(rng, ocfg, color)
     h = r * aspect  # half height
     if shape == "box":
         rx, ry = r, r * float(rng.uniform(0.6, 1.0))

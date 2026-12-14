@@ -1,0 +1,29 @@
+# PhysWM v3 Collision-Mass Shortcut (train): 2-object aimed collisions where mass ratio
+# genuinely governs momentum transfer (unlike single-object sliding where mass cancels out).
+base: sim_v3_train.yaml
+name: v3_shortcut_mass_train
+
+scenario_probs:
+  push: 1.0
+
+objects:
+  count: [2, 2]
+  min_gap: 0.02
+  region: [0.16, 0.12]
+  color_density_map:
+    red: [950, 1200]
+    orange: [950, 1200]
+    yellow: [950, 1200]
+    pink: [950, 1200]
+    brown: [950, 1200]
+    purple: [950, 1200]
+    blue: [200, 350]
+    cyan: [200, 350]
+    green: [200, 350]
+    white: [200, 350]
+    gray: [200, 350]
+    black: [200, 350]
+
+push:
+  aim_at_other_prob: 1.0
+  speed: [0.60, 1.40]

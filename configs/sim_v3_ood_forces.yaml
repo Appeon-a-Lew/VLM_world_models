@@ -1,0 +1,11 @@
+# PhysWM v3 TRUE OOD forces: strictly disjoint from ALL training speeds [0.25, 2.00] m/s.
+# Weak OOD: [0.08, 0.20] (< 0.25); Strong OOD: [2.40, 3.20] (> 2.00).
+base: sim_v3_train.yaml
+name: v3_ood_forces
+
+scenario_probs:
+  push: 0.6
+  stack: 0.4
+
+push:
+  speed_choices: [[0.08, 0.20], [2.40, 3.20]]

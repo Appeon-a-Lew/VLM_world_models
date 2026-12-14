@@ -62,7 +62,7 @@ def _force_bucket_breakdown(preds: list[dict], episodes: dict[str, Episode]) -> 
         ep = episodes.get(p["episode_id"])
         if ep is None or ep.action.type == "drop":
             continue
-        b = "weak (<0.3)" if ep.action.speed < 0.3 else ("strong (>1.8)" if ep.action.speed > 1.8 else "in-range")
+        b = "weak (<0.25)" if ep.action.speed < 0.25 else ("strong (>2.0)" if ep.action.speed > 2.0 else "in-range")
         buckets[b].extend(r for r in per_object_rows(p, ep) if r["target"])
     out = {}
     for b, rows in sorted(buckets.items()):

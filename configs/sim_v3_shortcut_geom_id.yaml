@@ -1,0 +1,3 @@
+# PhysWM v3 Geometric-Stability Shortcut (ID test): same warm=tall, cool=short mapping as train.
+base: sim_v3_shortcut_geom_train.yaml
+name: v3_shortcut_geom_id
